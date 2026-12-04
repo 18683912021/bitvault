@@ -12,11 +12,16 @@
 # 只朝有利方向、同价不重复下单、失败可见可追踪；③ trailing 抬高 SL 越过现价时
 # 当 tick 即平仓（§6 行为确认，不做代码改动）。
 import asyncio
+import math
 import time
 from types import SimpleNamespace
 
+import pytest
+
+from app import db
 from app.brain import autopilot as ap_mod
 from app.brain.autopilot import TRAIL_ATR, Autopilot
+from app.core.trade_costs import net_breakeven_trigger
 from app.market.data_service import DataService
 from app.paper.paper_engine import PaperEngine
 from conftest import FakeRisk
@@ -48,27 +53,57 @@ class FakeOkxAccount:
         self.positions: list[dict] = []
         self.summary = {"totalEq": 10000.0, "details": [{"ccy": "USDT", "availBal": "10000"}]}
 
-    def set_pos(self, inst_id, sz, entry_px):
-        self.positions = [{"instId": inst_id, "pos": str(sz), "avgPx": str(entry_px)}]
+    def set_pos(self, inst_id, sz, entry_px, side="long"):
+        self.positions = [{"instId": inst_id, "instType": "MARGIN", "mgnMode": "isolated",
+                           "ccy": "USDT", "lever": "10", "avgPx": str(entry_px),
+                           "posCcy": "USDT" if side == "short" else "ETH",
+                           "pos": str(sz * entry_px if side == "short" else sz),
+                           "liabCcy": "ETH" if side == "short" else "USDT",
+                           "liab": str(sz if side == "short" else sz * entry_px * .9), "interest": "0"}]
 
 
 class FakeOms:
     """OKX 下单引擎替身：记录 place_intent / sync_position_sl / find_position_sl 调用。"""
 
-    def __init__(self, acct: FakeOkxAccount, fail_sync=False, existing_algo=None):
+    def __init__(self, acct: FakeOkxAccount, data: FakeData, fail_sync=False, existing_algo=None):
         self.acct = acct
+        self.data = data
+        self.fill_ratio = 1.0
         self.fail_sync = fail_sync
         self.existing_algo = existing_algo      # 模拟交易所侧已有止损单（用于重启恢复用例）
         self.calls: list[tuple] = []
 
     async def place_intent(self, intent):
         self.calls.append(("place_intent", dict(intent)))
-        if intent.get("reduce_only"):
-            for p in self.acct.positions:
-                if p["instId"] == intent["inst_id"]:
-                    left = max(0.0, float(p["pos"]) - float(intent["sz_base"]))
+        assert intent.get("reduce_only"), "本替身仅模拟持仓退出"
+        clid = f"T{len(self.calls)}"
+        requested = float(intent["sz_base"])
+        filled = requested * self.fill_ratio
+        side = "short" if intent["side"] == "buy" else "long"
+        for p in self.acct.positions:
+            if p["instId"] == intent["inst_id"]:
+                have = float(p["liab"] if side == "short" else p["pos"])
+                filled = min(have, filled)
+                left = max(0., have - filled)
+                if side == "short":
+                    p["liab"] = str(left)
+                    p["pos"] = str(left * float(p["avgPx"]))
+                else:
                     p["pos"] = str(left)
-        return {"cl_ord_id": f"T{len(self.calls)}", "state": "filled", "sz": intent["sz_base"]}
+        px = self.data.last
+        fee = -filled * px * ap_mod.se.FEE_TAKER
+        state = "filled" if filled == requested else ("partially_canceled" if filled else "canceled")
+        now = int(time.time() * 1000)
+        db.execute(
+            "INSERT INTO orders (cl_ord_id, inst_id, td_mode, side, pos_side, ord_type, sz, filled_sz,"
+            " avg_px, fee, state, source, venue, leverage, reduce_only, ct_val, created_at, updated_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (clid, intent["inst_id"], "isolated", intent["side"], side, "ioc", requested, filled,
+             px, fee, state, "autopilot:close", "okx", 10, 1, 1., now, now))
+        if filled:
+            db.execute("INSERT INTO trades (cl_ord_id, inst_id, side, px, sz, fee, fee_ccy, ts) VALUES (?,?,?,?,?,?,?,?)",
+                       (clid, intent["inst_id"], intent["side"], px, filled, fee, "USDT", now))
+        return db.query_one("SELECT * FROM orders WHERE cl_ord_id=?", (clid,))
 
     async def find_position_sl(self, inst_id, pos_side="long"):
         self.calls.append(("find_sl", inst_id, pos_side))
@@ -115,13 +150,13 @@ def _paper_ap(fresh_db, last=2650.0, entry=2600.0, sz=0.5, side="long"):
     return ap, data
 
 
-def _okx_ap(fresh_db, last=2650.0, acct_pos=0.5, acct_entry=2600.0, fail_sync=False):
+def _okx_ap(fresh_db, last=2650.0, acct_pos=0.5, acct_entry=2600.0, fail_sync=False, side="long"):
     """okx venue 的 autopilot（live_ready），下单走 FakeOms。"""
     data = FakeData([ETH], last=last)
     paper = PaperEngine(data, FakeRisk())
     acct = FakeOkxAccount()
-    acct.set_pos("ETH-USDT", acct_pos, acct_entry)
-    oms = FakeOms(acct, fail_sync=fail_sync)
+    acct.set_pos("ETH-USDT", acct_pos, acct_entry, side)
+    oms = FakeOms(acct, data, fail_sync=fail_sync)
     ap = Autopilot(data, paper, FakeRisk())
     ap.bind_svc(SimpleNamespace(venue="okx", inst_id="ETH-USDT", has_key=lambda: True,
                                 oms=oms, account=acct, private_ws=None))
@@ -142,6 +177,34 @@ def _mk_pos(inst_id="ETH-USDT", side="long", entry=2600.0, sz=0.5, sl=2580.0,
         "leverage": lev, "margin": 0.0, "liq_px": None, "setup": "discovered",
         "venue": "okx", "bars_since_open": 0,
     }
+
+
+def _seed_open_fill(pos, venue="okx", fee_ccy="USDT"):
+    """完整开仓成交为费用保本提供依据，不用猜测收养仓位的历史成本。"""
+    clid = f"OPEN{venue}{pos['side']}"
+    pos["cl_ord_id"] = clid
+    ts = int(time.time() * 1000) - 1000
+    px, sz = pos["entry_px"], pos["orig_sz"]
+    fee = px * sz * ap_mod.se.FEE_TAKER * (-1 if venue == "okx" else 1)
+    side = "sell" if pos["side"] == "short" else "buy"
+    db.execute("INSERT INTO orders (cl_ord_id, inst_id, side, pos_side, sz, filled_sz, avg_px, state,"
+               " source, venue, reduce_only, ct_val, created_at, updated_at, td_mode, leverage) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+               (clid, pos["inst_id"], side, pos["side"], sz, sz, px, "filled", "autopilot:open", venue, 0, 1., ts, ts, "isolated", 10))
+    db.execute("INSERT INTO trades (cl_ord_id, inst_id, side, px, sz, fee, fee_ccy, ts) VALUES (?,?,?,?,?,?,?,?)",
+               (clid, pos["inst_id"], side, px, sz, fee, fee_ccy, ts))
+
+
+def _expected_net_trigger(pos):
+    fills = db.query("SELECT t.* FROM trades t JOIN orders o ON o.cl_ord_id=t.cl_ord_id"
+                     " WHERE o.reduce_only=1 ORDER BY t.id")
+    sign = -1 if pos["side"] == "short" else 1
+    gross = sum(sign * (f["px"] - pos["entry_px"]) * f["sz"] for f in fills)
+    paid = pos["entry_px"] * pos["orig_sz"] * ap_mod.se.FEE_TAKER + sum(abs(f["fee"]) for f in fills)
+    raw = net_breakeven_trigger(side=pos["side"], entry=pos["entry_px"], remaining_base=pos["sz"],
+                               realized_gross=gross, paid_fees=paid,
+                               exit_fee_rate=ap_mod.se.FEE_TAKER, slippage=ap_mod.se.SLIP_PCT)
+    return (math.floor(raw / ETH["tickSz"] + 1e-9) if pos["side"] == "short"
+            else math.ceil(raw / ETH["tickSz"] - 1e-9)) * ETH["tickSz"]
 
 
 # =========================================================================
@@ -232,16 +295,20 @@ def test_okx_long_tp1_syncs_breakeven_once(fresh_db):
     """LONG TP1 到达 → 本地推保本 + 交易所侧止损同步到保本价，且只同步一次。"""
     ap, data, oms = _okx_ap(fresh_db, last=2640.0, acct_pos=0.5, acct_entry=2600.0)
     pos = _mk_pos(entry=2600.0, sz=0.5, sl=2580.0, risk=20.0)
+    _seed_open_fill(pos)
     ap.positions["ETH-USDT"] = pos
 
     _sync(ap._manage_position("ETH-USDT", 2640.0))       # 触及 TP1（2600+20）
     assert pos["tp1_done"] is True
-    assert pos["sl_px"] == pos["entry_px"], "TP1 后本地止损应推到保本"
+    expected = _expected_net_trigger(pos)
+    assert pos["sz"] == pytest.approx(.375), "TP1 必须按落库实际成交减仓"
+    assert pos["sl_px"] == expected, "保本需计入完整开仓费、已实现毛利、平仓费和预计余仓退出成本"
+    assert expected != pos["entry_px"], "禁止用入场价代替整笔交易费用预估保本价"
     calls = oms.sync_calls()
     assert len(calls) == 1, f"应同步一次交易所止损，实际 {len(calls)} 次"
-    assert calls[0][1] == "ETH-USDT" and calls[0][2] == 2600.0 and calls[0][3] == "long"
+    assert calls[0][1] == "ETH-USDT" and calls[0][2] == expected and calls[0][3] == "long"
     assert calls[0][4] == pos["sz"], "同步应使用平仓后的最新持仓量"
-    assert pos["exch_sl"]["ok"] is True and pos["exch_sl"]["px"] == 2600.0
+    assert pos["exch_sl"]["ok"] is True and pos["exch_sl"]["px"] == expected
 
     # 后续 tick 止损未变 → 不得重复下单
     ap.positions["ETH-USDT"]["tp1_done"] = True
@@ -277,18 +344,21 @@ def test_okx_long_trailing_syncs_only_on_change_and_only_upward(fresh_db):
 
 def test_okx_short_tp1_and_trailing_sync_downward_only(fresh_db):
     """SHORT 镜像：TP1 保本同步、TP2 trailing 只向下同步。"""
-    ap, data, oms = _okx_ap(fresh_db, last=2560.0, acct_pos=0.5, acct_entry=2600.0)
+    ap, data, oms = _okx_ap(fresh_db, last=2560.0, acct_pos=0.5, acct_entry=2600.0, side="short")
     pos = _mk_pos(side="short", entry=2600.0, sz=0.5, sl=2620.0, risk=20.0, atr_pct=0.2)
+    _seed_open_fill(pos)
     ap.positions["ETH-USDT"] = pos
 
     _sync(ap._manage_position("ETH-USDT", 2560.0))       # 触及 TP1（2600−20）
-    assert pos["tp1_done"] is True and pos["sl_px"] == 2600.0
+    expected = _expected_net_trigger(pos)
+    assert pos["tp1_done"] is True and pos["sl_px"] == expected
+    assert pos["sz"] == pytest.approx(.375)
     c1 = oms.sync_calls()
-    assert len(c1) == 1 and c1[0][2] == 2600.0 and c1[0][3] == "short"
+    assert len(c1) == 1 and c1[0][2] == expected and c1[0][3] == "short"
 
     pos["tp2_done"] = True
     pos["low_water"] = 2540.0
-    _sync(ap._manage_position("ETH-USDT", 2540.0))       # trail = min(2600, 2540+5.2)=2545.2
+    _sync(ap._manage_position("ETH-USDT", 2550.0))       # 验证 trailing，未到 TP3，不触发整仓退出
     assert pos["sl_px"] < 2600.0, "SHORT trailing 应下移止损"
     c2 = oms.sync_calls()
     assert len(c2) == 2 and c2[1][2] == pos["sl_px"], "SHORT 下移应同步"
@@ -298,10 +368,11 @@ def test_okx_sync_failure_is_visible_and_tracked(fresh_db):
     """同步失败：不静默（error 通知 + 状态记录），且不影响本地止损与后续流程。"""
     ap, data, oms = _okx_ap(fresh_db, last=2640.0, acct_pos=0.5, acct_entry=2600.0, fail_sync=True)
     pos = _mk_pos(entry=2600.0, sz=0.5, sl=2580.0, risk=20.0)
+    _seed_open_fill(pos)
     ap.positions["ETH-USDT"] = pos
 
     _sync(ap._manage_position("ETH-USDT", 2640.0))
-    assert pos["sl_px"] == 2600.0, "本地止损不受交易所同步失败影响"
+    assert pos["sl_px"] == _expected_net_trigger(pos), "本地费用预估止损不受交易所同步失败影响"
     st = pos.get("exch_sl") or {}
     assert st.get("ok") is False and "mock" in (st.get("err") or ""), f"失败状态必须可追踪：{st}"
     assert st.get("fail_count") == 1, f"失败次数必须记录：{st}"
@@ -314,12 +385,13 @@ def test_okx_failed_sync_is_retried_after_rate_limit(fresh_db):
     """失败后：限流窗口内不重试（防每 tick 下单），窗口过后自动重试一次并恢复成功。"""
     ap, data, oms = _okx_ap(fresh_db, last=2640.0, acct_pos=0.5, acct_entry=2600.0, fail_sync=True)
     pos = _mk_pos(entry=2600.0, sz=0.5, sl=2580.0, risk=20.0)
+    _seed_open_fill(pos)
     ap.positions["ETH-USDT"] = pos
 
     _sync(ap._manage_position("ETH-USDT", 2640.0))          # TP1 → 同步失败
     assert len(oms.sync_calls()) == 1
-    pos["tp1_done"] = pos["tp2_done"] = True
-    pos["high_water"] = 2605.0                              # 固定水位 → trailing 不再改动 SL
+    assert pos["tp1_done"] is True
+    assert pos["tp2_done"] is False                         # 尚未到 TP2，独立验证同步重试而非 trailing
 
     for _ in range(3):                                      # 限流窗口内多次 tick
         _sync(ap._manage_position("ETH-USDT", 2605.0))
@@ -355,11 +427,79 @@ def test_paper_venue_does_not_sync_exchange_sl(fresh_db):
     ap, data = _paper_ap(fresh_db, last=2640.0, entry=2600.0)
     pos = _mk_pos(entry=2600.0, sz=0.5, sl=2580.0, risk=20.0)
     pos["venue"] = "paper"
+    _seed_open_fill(pos, venue="paper")
     ap.positions["ETH-USDT"] = pos
 
     _sync(ap._manage_position("ETH-USDT", 2640.0))
-    assert pos["sl_px"] == 2600.0
+    assert pos["tp1_done"] is True
+    assert pos["sl_px"] == _expected_net_trigger(pos)
     assert "exch_sl" not in pos, "paper 不应产生交易所止损状态"
+
+
+@pytest.mark.parametrize("missing", ["open_fill", "known_fee_currency"])
+def test_tp1_confirmed_fill_without_complete_cost_keeps_stop(fresh_db, missing):
+    ap, _, oms = _okx_ap(fresh_db, last=2640.0)
+    pos = _mk_pos(entry=2600., sz=.5, sl=2580., risk=20.)
+    if missing == "known_fee_currency":
+        _seed_open_fill(pos, fee_ccy="ETH")
+    ap.positions["ETH-USDT"] = pos
+
+    _sync(ap._manage_position("ETH-USDT", 2640.))
+    assert pos["tp1_done"] is True and pos["sz"] == pytest.approx(.375)
+    assert pos["sl_px"] == 2580., "缺成本时不可把入场价伪装成保本价"
+    assert pos["breakeven_pending"] is True
+    assert "缺少完整" in pos["breakeven_unavailable"]
+    assert oms.sync_calls() == []
+
+
+def test_tp1_unfilled_terminal_order_cannot_advance_stage(fresh_db):
+    ap, _, oms = _okx_ap(fresh_db, last=2640.0)
+    pos = _mk_pos(entry=2600., sz=.5, sl=2580., risk=20.)
+    _seed_open_fill(pos)
+    ap.positions["ETH-USDT"] = pos
+    oms.fill_ratio = 0.
+
+    _sync(ap._manage_position("ETH-USDT", 2640.))
+    order = fresh_db.query_one("SELECT * FROM orders WHERE reduce_only=1")
+    assert order["state"] == "canceled" and order["filled_sz"] == 0.
+    assert pos["tp1_done"] is False and pos["sz"] == .5
+    assert pos["sl_px"] == 2580. and not oms.sync_calls()
+    _sync(ap._manage_position("ETH-USDT", 2640.))
+    assert len(oms.place_calls()) == 1, "失败冷却期间不可每tick重新平仓"
+
+
+def test_tp1_partial_fill_only_marks_done_after_remainder_fills(fresh_db):
+    ap, _, oms = _okx_ap(fresh_db, last=2640.0)
+    pos = _mk_pos(entry=2600., sz=.5, sl=2580., risk=20.)
+    _seed_open_fill(pos)
+    ap.positions["ETH-USDT"] = pos
+    oms.fill_ratio = .5
+
+    _sync(ap._manage_position("ETH-USDT", 2640.))
+    assert pos["tp1_done"] is False
+    assert pos["tp1_filled"] == pytest.approx(.0625)
+    assert pos["sz"] == pytest.approx(.4375)
+    assert pos["sl_px"] == 2580. and not oms.sync_calls()
+    oms.fill_ratio = 1.
+    _sync(ap._manage_position("ETH-USDT", 2640.))
+    assert oms.place_calls()[-1][1]["sz_base"] == pytest.approx(.0625), "只补齐TP1剩余量"
+    assert pos["tp1_done"] is True and pos["sz"] == pytest.approx(.375)
+    assert pos["sl_px"] == _expected_net_trigger(pos)
+    assert len(oms.sync_calls()) == 1
+
+
+@pytest.mark.parametrize("side,market,old_sl", [("long", 2640., 2598.), ("short", 2560., 2602.)])
+def test_cost_breakeven_does_not_loosen_existing_stop(fresh_db, side, market, old_sl):
+    ap, _, oms = _okx_ap(fresh_db, last=market, side=side)
+    pos = _mk_pos(side=side, entry=2600., sz=.5, sl=old_sl, risk=20.)
+    _seed_open_fill(pos)
+    ap.positions["ETH-USDT"] = pos
+
+    _sync(ap._manage_position("ETH-USDT", market))
+    candidate = _expected_net_trigger(pos)
+    assert candidate < old_sl if side == "long" else candidate > old_sl
+    assert pos["tp1_done"] is True and pos["sl_px"] == old_sl
+    assert oms.sync_calls() == [], "成本保本仅能收紧止损，不能覆盖已更优的保护价"
 
 
 # =========================================================================

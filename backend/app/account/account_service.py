@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 
 from app.core import event_bus
@@ -11,12 +12,43 @@ from app import db
 log = logging.getLogger("bitvault.account")
 
 
+def margin_position_details(position: dict) -> dict:
+    """OKX MARGIN pos 为正且单位由 posCcy 决定，不能当有符号基础币数量。
+
+    官方字段定义：https://www.okx.com/docs-v5/en/#trading-account-rest-api-get-positions
+    空头需要买回基础币负债及未结利息；多头 pos 本身就是基础币持仓。
+    """
+    parts = str(position.get("instId") or "").split("-")
+    if len(parts) != 2:
+        raise ValueError("杠杆现货标的格式非法")
+    base, quote = parts
+    pos_ccy = position.get("posCcy")
+    mode = position.get("mgnMode")
+    ccy = position.get("ccy")
+    if mode not in ("isolated", "cross") or ccy not in (base, quote):
+        raise ValueError("杠杆仓位缺少保证金模式或保证金币种，不能按现货退出")
+    if pos_ccy == base:
+        side = "long"
+        size = abs(float(position.get("pos") or 0))
+    elif pos_ccy == quote:
+        side = "short"
+        if position.get("liabCcy") != base:
+            raise ValueError("杠杆空仓缺少基础币负债，不能把计价币持仓当基础币")
+        size = float(position.get("liab") or 0) + float(position.get("interest") or 0)
+    else:
+        raise ValueError("杠杆仓位缺少有效 posCcy，无法确认方向")
+    if not math.isfinite(size) or size <= 0:
+        raise ValueError("杠杆仓位基础币数量非法")
+    return {"side": side, "sz_base": size, "td_mode": mode, "ccy": ccy}
+
+
 class AccountService:
     def __init__(self, client, env: str):
         self.client = client
         self.env = env
         self.summary: dict = {}
         self.positions: list[dict] = []
+        self.positions_stale = True
         self.account_config: dict = {}
         self._snap_ts = 0
         self._task: asyncio.Task | None = None
@@ -42,6 +74,10 @@ class AccountService:
                         "1": "现货模式", "2": "单币种保证金", "3": "跨币种保证金", "4": "组合保证金",
                     }.get(str(c.get("acctLv")), str(c.get("acctLv"))),
                     "posMode": c.get("posMode"),  # net_mode / long_short_mode
+                    "autoLoan": c.get("autoLoan"),
+                    "mgnIsoMode": c.get("mgnIsoMode"),
+                    "enableSpotBorrow": c.get("enableSpotBorrow"),
+                    "spotBorrowAutoRepay": c.get("spotBorrowAutoRepay"),
                     "uid": c.get("uid"),
                     "canTrade": c.get("acctLv") is not None,
                 }
@@ -73,6 +109,8 @@ class AccountService:
         # get_balance 独立 try：失败时保留旧 summary 但标记 stale（风控可用此判断）
         try:
             bal = await self.client.get_balance()
+            if not bal or bal[0].get("totalEq") in (None, ""):
+                raise ValueError("账户余额响应缺少 totalEq")
             details = bal[0] if bal else {}
             self.summary = {
                 "env": self.env,
@@ -89,6 +127,7 @@ class AccountService:
             pos = await self.client.get_positions()
             self.positions = [
                 {
+                    **{k: p.get(k) for k in ("instType", "posCcy", "liabCcy", "ccy", "posId", "availPos")},
                     "instId": p["instId"], "posSide": p.get("posSide"), "pos": float(p.get("pos") or 0),
                     "avgPx": float(p.get("avgPx") or 0), "markPx": float(p.get("markPx") or 0),
                     "upl": float(p.get("upl") or 0), "uplRatio": float(p.get("uplRatio") or 0),
@@ -98,14 +137,18 @@ class AccountService:
                     "marginRatio": float(p["marginRatio"]) if p.get("marginRatio") else None,
                     "mgnRatio": float(p["mgnRatio"]) if p.get("mgnRatio") else None,
                     "imr": float(p.get("imr") or 0),
+                    "margin": float(p.get("margin") or 0),
+                    "liab": float(p.get("liab") or 0),
+                    "interest": float(p.get("interest") or 0),
                 }
-                for p in pos if float(p.get("pos") or 0) != 0
+                for p in pos if float(p.get("pos") or 0) != 0 or float(p.get("liab") or 0) != 0
             ]
+            self.positions_stale = False
         except Exception as e:
-            # 持仓获取失败 → 清空旧数据（避免幻影持仓）
-            log.warning("获取持仓失败: %s — 清空旧持仓数据防止幻影持仓", e)
-            self.positions = []
-        payload = {"summary": self.summary, "positions": self.positions}
+            log.warning("获取持仓失败: %s — 保留旧持仓并标记未知，禁止将请求失败当作空仓", e)
+            self.positions_stale = True
+        payload = {"summary": self.summary, "positions": self.positions,
+                   "positions_stale": self.positions_stale}
         event_bus.publish("account", payload)
         if self.on_refresh:
             try:

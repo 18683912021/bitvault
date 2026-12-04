@@ -33,13 +33,82 @@ DD_PAUSE_PCT = 6.0           # 回撤 > 6% 暂停开仓
 LOSS_STREAK_THROTTLE = 2     # 连亏 ≥2 仓位 ×0.75（≥3 ×0.5，暂停走 throttle）
 MAX_SL_ATR_X = 3.0           # 止损距离 > 3×ATR 视为"距止损太远"
 
+# 趋势延续入口（trend_continuation）：只增加候选，原 breakout_retest 路径逐字不变。
+# 判据全部复用既有原语（近40根极值 / 0.3×ATR 突破强度 / 0.2×ATR 跌破容忍 / EMA9·EMA21 / HTF）。
+TC_DIST_ATR = 1.5            # 距突破位 ≤1.5×ATR（结构上方/合理浅回踩）才视为趋势延续
+TC_INVALID_ATR = 0.2         # 与 detect_setup 一致：收盘跌破 level−0.2×ATR 视为有效跌破
+
 FEE_TAKER = 0.001
 SLIP_PCT = 0.0002
 ROUNDCOST_PCT = FEE_TAKER * 2 + SLIP_PCT * 2   # 往返成本 ≈ 0.24%
+TP1_R, TP1_PCT = 1.0, 0.25
+TP2_R, TP2_PCT = 2.0, 0.35
+TP3_R = 3.0
+TRAIL_ATR = 2.5
+WEIGHTED_TP_R = TP1_R * TP1_PCT + TP2_R * TP2_PCT + TP3_R * (1 - TP1_PCT - TP2_PCT)
+RESEARCH_PULLBACK_HTF = "research_pullback_htf"
+
+
+def strategy_modes_for(venue: str) -> tuple[str, ...]:
+    modes = ("official", "research_pullback")
+    return (*modes, RESEARCH_PULLBACK_HTF) if venue == "paper" else modes
 
 
 def _clamp(v: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, v))
+
+
+def setup_gate(setup: str, require_setup: bool, setup_filter: str, strategy_mode: str,
+               allow_trend_continuation: bool = False) -> str | None:
+    """运行与回测共用的形态准入，保持原自动驾驶语义。"""
+    if require_setup and setup == "none":
+        return "无形态(require_setup)"
+    if setup == "trend_continuation":
+        return None if allow_trend_continuation else "趋势延续入口未启用"
+    if setup_filter and setup != setup_filter:
+        if strategy_mode in ("research_pullback", RESEARCH_PULLBACK_HTF) and setup == "pullback":
+            return None
+        return f"非指定形态(需{setup_filter})"
+    return None
+
+
+def evaluate_entry(candles: list[dict], factors: dict, side: str, ctx: dict, *,
+                   require_setup: bool = True, setup_filter: str = "breakout_retest",
+                   strategy_mode: str = "official", enable_trend_continuation: bool = True,
+                   round_px=None, min_trend_adx: float = 0, tc_momentum_min: int = 0) -> dict:
+    """共享候选→评分→计划→守卫链；实验参数默认关闭，不自动选参。"""
+    htf4h, htf1h = ctx.get("htf_4h"), ctx.get("htf_1h")
+    setup = detect_setup(candles, factors, side)
+    skip = setup_gate(setup.get("setup", "none"), require_setup, setup_filter,
+                      strategy_mode, enable_trend_continuation)
+    if skip and enable_trend_continuation:
+        tc = detect_trend_continuation(candles, factors, side, htf4h, htf1h)
+        if tc.get("setup") == "trend_continuation":
+            setup, skip = tc, None
+    if skip:
+        return {"setup": setup, "skip": skip, "score": 0, "breakdown": [],
+                "plan": None, "ok": False, "checks": []}
+    score, breakdown = score_side(factors, side, setup, htf4h, htf1h)
+    plan = plan_trade(candles, factors, side, round_px=round_px)
+    gate_ctx = dict(ctx, enable_trend_continuation=enable_trend_continuation)
+    ok, checks = check_gate(candles, factors, side, score, plan, gate_ctx)
+    if strategy_mode == RESEARCH_PULLBACK_HTF and factors.get("regime") in ("trend_up", "trend_down"):
+        opposite = "down" if side == "long" else "up"
+        why = f"中周期趋势 {htf1h or '未知'}"
+        if htf1h == opposite:
+            why += "，与本次趋势单反向"
+        checks.append({"check": "mid_htf_conflict", "ok": htf1h != opposite,
+                       "why": why})
+    if min_trend_adx > 0 and factors.get("regime") in ("trend_up", "trend_down"):
+        adx = float(factors.get("adx_14") or 0)
+        checks.append({"check": "trend_strength", "ok": adx >= min_trend_adx,
+                       "why": f"ADX={adx:.1f}（最低 {min_trend_adx:g}）"})
+    if tc_momentum_min > 0 and setup.get("setup") == "trend_continuation":
+        momentum = next(item["v"] for item in breakdown if item["k"] == "动量")
+        checks.append({"check": "tc_momentum", "ok": momentum >= tc_momentum_min,
+                       "why": f"趋势延续动量分={momentum}（最低 {tc_momentum_min}）"})
+    return {"setup": setup, "skip": None, "score": score, "breakdown": breakdown,
+            "plan": plan, "ok": ok and all(c["ok"] for c in checks), "checks": checks}
 
 
 # ================= Entry Setup 识别（模式 A 趋势回调 / 模式 B 突破回踩） =================
@@ -116,6 +185,90 @@ def detect_setup(candles: list[dict], factors: dict, side: str) -> dict:
                       "long_side": long_side}
 
     return {"setup": setup, "why": why or "无明确形态（观望）", "detail": detail}
+
+
+# ================= 趋势延续入口（新路径：只增加候选，不改动 breakout_retest） =================
+def trend_continuation_context(candles: list[dict], factors: dict, side: str,
+                              htf_4h: str | None = None, htf_1h: str | None = None,
+                              plan: dict | None = None) -> dict | None:
+    """判定"明确的趋势延续场景"；满足返回上下文 dict，否则 None。
+
+    条件（全部复用既有原语，不新增指标）：
+      ① 4H 与 1H 同时与方向一致（不修改 HTF 逻辑，只是要求两者同向）
+      ② 近 3 根内出现收盘突破近 40 根极值 ± 0.3×ATR（与 detect_setup 模式 B 同一强度/窗口）
+      ③ 近 3 根收盘未有效跌破 level ∓ 0.2×ATR
+      ④ 距突破位 ≤ TC_DIST_ATR（结构上方/合理浅回踩），且未深入结构内部超过 0.2×ATR
+      ⑤ 动量：收盘与 EMA9/EMA21 同向排列（现有字段 ema_fast/ema_slow）
+      ⑥ 若传入 plan：sl_range 必须正常（止损距离与 ATR 倍数都在既有上限内）
+
+    注意：本函数只回答"是否属于趋势延续场景"，不做任何安全放行——
+    score / 11 项 gate / structure_room / cost / RR / risk / pretrade / OMS 仍由既有链路执行。
+    """
+    n = len(candles)
+    if n < 40:
+        return None
+    want = "up" if side == "long" else "down"
+    if htf_4h != want or htf_1h != want:
+        return None                                     # ① HTF 双周期同向
+    f = factors
+    atr = float(f.get("atr_14", 0) or 0)
+    if atr <= 0:
+        return None
+    long_side = side == "long"
+    highs = [c["h"] for c in candles]
+    lows = [c["l"] for c in candles]
+    closes = [c["c"] for c in candles]
+    base = highs[-40:-3] if long_side else lows[-40:-3]
+    if not base:
+        return None
+    level = max(base) if long_side else min(base)
+    if long_side:
+        broke = any(closes[i] > level + 0.3 * atr for i in range(n - 3, n))
+    else:
+        broke = any(closes[i] < level - 0.3 * atr for i in range(n - 3, n))
+    if not broke:
+        return None                                     # ② 有效突破（强度不降低）
+    for i in range(n - 3, n):                           # ③ 结构未被有效跌破
+        if long_side and closes[i] < level - TC_INVALID_ATR * atr:
+            return None
+        if not long_side and closes[i] > level + TC_INVALID_ATR * atr:
+            return None
+    last = closes[-1]
+    dist_atr = (last - level) / atr if long_side else (level - last) / atr
+    if dist_atr > TC_DIST_ATR or dist_atr < -TC_INVALID_ATR:
+        return None                                     # ④ 不追高、也不追已跌破结构的
+    ema9 = float(f.get("ema_fast", 0) or 0)
+    ema21 = float(f.get("ema_slow", 0) or 0)
+    if ema9 <= 0 or ema21 <= 0:
+        return None
+    if long_side and not (last > ema21 and ema9 > ema21):
+        return None
+    if not long_side and not (last < ema21 and ema9 < ema21):
+        return None                                     # ⑤ 动量同向
+    if plan is not None:                                # ⑥ sl_range 正常（既有上限口径）
+        entry = float(plan.get("entry") or 0)
+        risk_dist = float(plan.get("risk_dist") or 0)
+        if entry <= 0 or risk_dist <= 0:
+            return None
+        if risk_dist / entry > SL_MAX_PCT or float(plan.get("risk_atr_x") or 0) > MAX_SL_ATR_X:
+            return None
+    return {"level": round(level, 2), "atr": round(atr, 2), "dist_atr": round(dist_atr, 3),
+            "side": side, "htf_4h": htf_4h, "htf_1h": htf_1h}
+
+
+def detect_trend_continuation(candles: list[dict], factors: dict, side: str,
+                             htf_4h: str | None = None, htf_1h: str | None = None) -> dict:
+    """趋势延续/浅回踩入口（新路径）。返回与 detect_setup 同结构的结果。
+
+    仅在原 breakout_retest 未成立时作为额外候选来源；进入后仍走同一套
+    score → plan_trade → check_gate → 仓位/风控 → OMS 链路。
+    """
+    ctx = trend_continuation_context(candles, factors, side, htf_4h, htf_1h)
+    if ctx is None:
+        return {"setup": "none", "why": "非趋势延续场景", "detail": {"kind": "none"}}
+    return {"setup": "trend_continuation",
+            "why": f"趋势延续：突破 {ctx['level']:.0f} 后距突破位 {ctx['dist_atr']:+.2f}×ATR（4H/1H 同向）",
+            "detail": {"kind": "trend_continuation", **ctx}}
 
 
 # ================= 评分体系（纯规则 0-100） =================
@@ -260,8 +413,13 @@ def score_side(factors: dict, side: str, setup: dict,
 
 
 # ================= 追涨杀跌（Overextension Filter） =================
-def chase_blocked(factors: dict, side: str) -> str:
-    """返回拦截原因（空串=放行）。"""
+def chase_blocked(factors: dict, side: str, tc_exempt: bool = False) -> str:
+    """返回拦截原因（空串=放行）。
+
+    tc_exempt=True 表示处于"明确的趋势延续场景"（见 trend_continuation_context）：
+    此时**量比异常**与**BB/RSI 超买**不再单独拦截（强趋势贴轨、放量突破属于正常延续），
+    但 **EMA21 距离分支始终生效**——防真正追高的底线不变。
+    """
     atr_pct = float(factors.get("atr_pct", 0)) or 0.01
     dist = float(factors.get("ema21_dist_pct", 0))
     vr = float(factors.get("volume_ratio", 1))
@@ -272,15 +430,17 @@ def chase_blocked(factors: dict, side: str) -> str:
         if dist > hot:
             return f"价格高于 EMA21 达 {dist:.2f}%（>{hot:.2f}%），禁止追多，等回踩"
         if bb > 0.92 or rsi > 78:
-            return f"超买过热（bb={bb:.2f} RSI={rsi:.0f}），禁止追多"
-        if vr > CHASE_VOL_RATIO:
+            if not tc_exempt:
+                return f"超买过热（bb={bb:.2f} RSI={rsi:.0f}），禁止追多"
+        if vr > CHASE_VOL_RATIO and not tc_exempt:
             return f"量比 {vr:.1f} 异常放大，禁止追多"
     else:
         if -dist > hot:
             return f"价格低于 EMA21 达 {-dist:.2f}%（>{hot:.2f}%），禁止追空，等反抽"
         if bb < 0.08 or rsi < 22:
-            return f"超卖过热（bb={bb:.2f} RSI={rsi:.0f}），禁止追空"
-        if vr > CHASE_VOL_RATIO:
+            if not tc_exempt:
+                return f"超卖过热（bb={bb:.2f} RSI={rsi:.0f}），禁止追空"
+        if vr > CHASE_VOL_RATIO and not tc_exempt:
             return f"量比 {vr:.1f} 异常放大，禁止追空"
     return ""
 
@@ -336,9 +496,9 @@ def plan_trade(candles: list[dict], factors: dict, side: str, round_px=None) -> 
         tp = px + max(rr_target * (px - sl), px * 0.009)
     else:
         valid = [v for v in sw_h if v > px]
-        struct_sl = (max(valid) + SL_BUFFER_ATR * atr) if valid else None
+        struct_sl = (min(valid) + SL_BUFFER_ATR * atr) if valid else None
         atr_sl = px + (SL_ATR_TREND if trend_regime else SL_ATR_RANGE) * atr
-        sl = min(x for x in [struct_sl, atr_sl] if x is not None)
+        sl = max(x for x in [struct_sl, atr_sl] if x is not None)
         sl = max(sl, px + min_sl)
         sl = min(sl, px + SL_MAX_PCT * px)
         sup = [v for v in sw_l if v < px]
@@ -355,6 +515,7 @@ def plan_trade(candles: list[dict], factors: dict, side: str, round_px=None) -> 
         "entry": px, "sl": round_px(sl) if round_px else sl,
         "tp": round_px(tp) if round_px else tp,
         "risk_dist": risk, "reward_dist": reward,
+        "weighted_reward_dist": WEIGHTED_TP_R * risk,
         "rr": round(reward / risk, 2) if risk > 0 else 0,
         "rr_target": rr_target, "regime": regime,
         "sl_basis": "structure" if struct_sl is not None else "atr",
@@ -429,8 +590,17 @@ def check_gate(candles: list[dict], factors: dict, side: str, score: int, plan: 
     add("rr", plan["rr"] >= RR_MIN, f"RR={plan['rr']}（门槛 {RR_MIN}）")
 
     # ---- 5. 追涨杀跌 ----
-    chase = chase_blocked(f, side)
-    add("chase", not chase, chase or "非追单状态")
+    # 趋势延续场景下，量比异常 / BB·RSI 超买不单独阻止（距离分支始终生效）；其余情况规则不变。
+    tc_ctx = (trend_continuation_context(candles, f, side, htf_4h, htf_1h, plan=plan)
+              if ctx.get("enable_trend_continuation", True) else None)
+    chase = chase_blocked(f, side, tc_exempt=(tc_ctx is not None))
+    if chase:
+        add("chase", False, chase)
+    elif tc_ctx is not None and (float(f.get("bb_pos") or 0) > 0.92 or float(f.get("rsi_14") or 0) > 78
+                                 or float(f.get("volume_ratio") or 1) > CHASE_VOL_RATIO):
+        add("chase", True, f"趋势延续场景（距突破位 {tc_ctx['dist_atr']:+.2f}×ATR）：量比/超买不单独阻止，距离检查仍生效")
+    else:
+        add("chase", True, chase or "非追单状态")
 
     # ---- 6. 量价背离 ----
     div = divergence_blocked(candles, side)
@@ -465,11 +635,11 @@ def check_gate(candles: list[dict], factors: dict, side: str, score: int, plan: 
         add("structure_room", True, "无近距结构位")
 
     # ---- 9. 成本覆盖（毛利必须 ≥ 4×往返成本） ----
-    gross_profit_pct = reward_dist / plan["entry"]
+    gross_profit_pct = plan.get("weighted_reward_dist", reward_dist) / plan["entry"]
     if gross_profit_pct < ROUNDCOST_PCT * COST_COVER_X:
-        add("cost", False, f"预期毛利 {gross_profit_pct:.2%} < {ROUNDCOST_PCT * COST_COVER_X:.2%}（{COST_COVER_X}×往返成本），经济性不足")
+        add("cost", False, f"分批目标毛利 {gross_profit_pct:.2%} < {ROUNDCOST_PCT * COST_COVER_X:.2%}（{COST_COVER_X}×往返成本），经济性不足")
     else:
-        add("cost", True, f"毛利 {gross_profit_pct:.2%} 覆盖成本 {ROUNDCOST_PCT * COST_COVER_X:.2%}")
+        add("cost", True, f"分批目标毛利 {gross_profit_pct:.2%} 覆盖成本 {ROUNDCOST_PCT * COST_COVER_X:.2%}")
 
     # ---- 10. 连亏 / 熔断 / 回撤 ----
     if halted:

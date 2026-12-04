@@ -5,6 +5,10 @@ import { useAppStore } from '../store/useAppStore';
 import { getBrainStatus, updateBrainConfig, getPaperAccount, resetPaperAccount, getStatus, killSwitch } from '../api/endpoints';
 import { metaFromId } from '../components/InstrumentSelect';
 import { MCard, MCardTitle, MButton, MDialog, PnLText, toast } from './shared';
+import { tradingProductLabel } from '../utils/tradingProduct';
+import PaperCostNotice from '../components/PaperCostNotice';
+import AccessTokenSetting from '../components/AccessTokenSetting';
+import PaperForwardCheck from '../components/PaperForwardCheck';
 
 export default function MobileMine() {
   const nav = useNavigate();
@@ -19,6 +23,8 @@ export default function MobileMine() {
   const [killOpen, setKillOpen] = useState(false);
   const [modeConfirm, setModeConfirm] = useState<'normal' | 'sprint' | null>(null);
   const [busy, setBusy] = useState(false);
+  const confirmedLeverage = modeConfirm === 'sprint'
+    ? Math.min(10, brain?.leverage_cap ?? 10) : Math.min(2, brain?.leverage_cap ?? 2);
 
   useEffect(() => {
     const poll = async () => {
@@ -42,7 +48,7 @@ export default function MobileMine() {
     try {
       await updateBrainConfig({ mode, leverage: lev });
       setBrain(await getBrainStatus());
-      toast(`已切换到${mode === 'sprint' ? '冲刺' : '稳健'}模式（${lev}x）`);
+      toast(`已切换到${mode === 'sprint' ? '冲刺' : '稳健'}模式（${tradingProductLabel(instId, lev)} ${lev}x）`);
     } catch (e: any) {
       toast('切换失败：' + (e?.message || ''), 'err');
     } finally {
@@ -88,6 +94,7 @@ export default function MobileMine() {
 
   return (
     <div className="space-y-3.5 p-3.5">
+      <AccessTokenSetting />
       {/* 账户卡 */}
       <MCard glow>
         <MCardTitle title={venue === 'paper' ? '模拟盘账户' : 'OKX 实盘账户'} extra={
@@ -111,6 +118,8 @@ export default function MobileMine() {
         </div>
       </MCard>
 
+      {venue === 'paper' && <PaperForwardCheck />}
+
       {/* 驾驶模式 */}
       <MCard>
         <MCardTitle title="驾驶模式（杠杆）" extra={
@@ -121,17 +130,19 @@ export default function MobileMine() {
             active={brain?.mode !== 'sprint'}
             title="稳健"
             lev={`${Math.min(2, brain?.leverage_cap ?? 2)}x`}
-            desc="仓位保守"
+            desc={tradingProductLabel(instId, Math.min(2, brain?.leverage_cap ?? 2))}
             onClick={() => setModeConfirm('normal')}
           />
           <ModeBtn
             active={brain?.mode === 'sprint'}
             title="冲刺"
             lev={`${Math.min(10, brain?.leverage_cap ?? 10)}x`}
-            desc="收益与风险放大"
+            desc={tradingProductLabel(instId, Math.min(10, brain?.leverage_cap ?? 10))}
             onClick={() => setModeConfirm('sprint')}
           />
         </div>
+        <p className="mt-3 text-[11px] text-white/50">杠杆调整保证金需求，下单金额由风险预算和单笔上限决定。</p>
+        {venue === 'paper' && <PaperCostNotice model={paper?.cost_model} dark />}
       </MCard>
 
       {/* 紧急制动 */}
@@ -201,7 +212,7 @@ export default function MobileMine() {
       <MDialog
         open={modeConfirm != null}
         title={`切换到${modeConfirm === 'sprint' ? '冲刺' : '稳健'}模式？`}
-        desc={`将使用 ${modeConfirm === 'sprint' ? Math.min(10, brain?.leverage_cap ?? 10) : Math.min(2, brain?.leverage_cap ?? 2)}x 杠杆（上限 ${brain?.leverage_cap ?? 10}x）。策略信号和止损不变，仓位放大对应倍数。`}
+        desc={`将使用${tradingProductLabel(instId, confirmedLeverage)} ${confirmedLeverage}x（风控上限 ${brain?.leverage_cap ?? 10}x）。杠杆调整保证金需求，下单金额由风险预算和单笔上限决定。`}
         okText="确认切换"
         onOk={() => switchMode(modeConfirm!)}
         onClose={() => setModeConfirm(null)}

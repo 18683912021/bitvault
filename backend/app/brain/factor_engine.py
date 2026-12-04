@@ -244,7 +244,7 @@ def classify_regime(candles: list[dict]) -> dict[str, Any]:
     extreme_reason = ""
     if atr_spike >= 1.8:
         extreme_reason = f"ATR 突增 {atr_spike:.1f} 倍于常态"
-    elif last_range >= atr * 2.5 and atr > 0:
+    elif last_range >= (atr / last) * 2.5 and atr > 0 and last > 0:
         extreme_reason = f"单根振幅 {last_range * 100:.2f}% 异常（>=2.5×ATR）"
     elif vol_ratio >= 4 and abs(ret_3) >= 0.012:
         extreme_reason = f"放量暴涨暴跌：3 根 {ret_3 * 100:+.2f}%、量比 {vol_ratio:.1f}"
@@ -376,7 +376,7 @@ def compute_factors(candles: list[dict]) -> dict[str, Any]:
         "vol_pct": round(vol_pct, 3),
         "trend": trend,
         "trend_strength": round(trend_strength * 100, 3),
-        "ema_fast": round(ema_fast, 2),
+        "ema_fast": ema_fast,
         "ema_slow": ema_slow,
         "volume_ratio": round(volume_ratio, 3),
     }

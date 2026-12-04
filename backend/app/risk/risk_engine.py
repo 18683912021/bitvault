@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import time
 import uuid
 
@@ -31,15 +32,15 @@ class RiskEngine:
             self.state.pop("peak_equity", None)
             self.state.pop("day_start_equity", None)
             db.set_setting("risk_state", self.state)
-        # 最近一次权益（分 venue），用于"大额出入金"检测（单次骤降 >20% → 基线重置，不误熔断）
-        self._last_equity: dict[str, float] = {}
+        self._migrate_legacy_state()
         self._order_ts: list[float] = []
         self.oms = None        # 注入
         self.manager = None    # 注入
         self.account = None    # 注入：实盘账户（OKX）
         self.paper = None      # 注入：PaperEngine（模拟盘账户摘要，venue=paper 的占比校验用）
         self.env = "none"      # 未连接 Key 前为 none；连接 demo/live Key 后由 Services 更新
-        self._breaker_lock = asyncio.Lock()
+        self._breaker_locks = {v: asyncio.Lock() for v in ("paper", "okx")}
+        self._breaker_pending: set[str] = set()
         # 生效的杠杆上限：以风控中心 risk_rules.leverage_cap 为准（可在页面编辑），
         # 代码常量 config.LEVERAGE_CAP 只作兜底。更新规则后 load_rules() 热生效。
         self.lever_cap: int = config.LEVERAGE_CAP
@@ -66,6 +67,40 @@ class RiskEngine:
     def _rule(self, rule_type: str):
         return self.rules.get(rule_type)
 
+    @staticmethod
+    def _venue(venue: str) -> str:
+        if venue not in ("paper", "okx"):
+            raise ValueError(f"未知交易 venue: {venue}")
+        return venue
+
+    def _migrate_legacy_state(self) -> None:
+        """旧全局暂停来源不明，保守迁移到两边；恢复一边不能放开另一边。"""
+        if not any(k in self.state for k in ("halted", "halt_reason", "reduce_hint")):
+            return
+        for venue in ("paper", "okx"):
+            if self.state.get("halted"):
+                self.state[f"{venue}_halted"] = True
+                self.state[f"{venue}_halt_reason"] = self.state.get("halt_reason") or "旧版全局风控熔断"
+            if self.state.get("reduce_hint"):
+                self.state[f"{venue}_reduce_hint"] = True
+        for key in ("halted", "halt_reason", "reduce_hint"):
+            self.state.pop(key, None)
+        db.set_setting("risk_state", self.state)
+
+    def is_halted(self, venue: str = "okx") -> bool:
+        v = self._venue(venue)
+        return bool(self.state.get("halted") or self.state.get(f"{v}_halted"))
+
+    def halt_reason(self, venue: str = "okx") -> str:
+        v = self._venue(venue)
+        if self.state.get("halted"):
+            return self.state.get("halt_reason") or "旧版全局风控熔断"
+        return self.state.get(f"{v}_halt_reason", "")
+
+    def reduce_hint(self, venue: str = "okx") -> bool:
+        v = self._venue(venue)
+        return bool(self.state.get("reduce_hint") or self.state.get(f"{v}_reduce_hint"))
+
     def _venue_account(self, venue: str) -> tuple[float, list[dict]]:
         """按 venue 取（权益, 持仓）：paper→模拟盘账户，其余→实盘账户。
 
@@ -88,13 +123,14 @@ class RiskEngine:
         venue: str = "okx", leverage: int = 1,
     ) -> None:
         """抛出 RiskBlocked 表示拦截。venue=paper 时跳过下单频率限制（本地撮合无交易所配额）。"""
+        venue = self._venue(venue)
         if not config.InstrumentRegistry.contains(inst_id):
             db.add_risk_event("whitelist", "error", "blocked", {"inst_id": inst_id})
             raise RiskBlocked(f"标的 {inst_id} 不在支持集内")
 
-        # 全局熔断状态：只允许减仓单
-        if self.state.get("halted") and not reduce_only:
-            raise RiskBlocked(f"风控熔断中，禁止开仓：{self.state.get('halt_reason')}")
+        # 仅阻止该 venue 的新仓；减仓在熔断期间仍允许。
+        if self.is_halted(venue) and not reduce_only:
+            raise RiskBlocked(f"风控熔断中，禁止开仓（{venue}）：{self.halt_reason(venue)}")
 
         # 杠杆上限强制执行（以风控中心可配风险规则为准）
         if leverage > self.lever_cap and not reduce_only:
@@ -138,15 +174,28 @@ class RiskEngine:
                     raise RiskBlocked(f"仓位占比超过上限（{venue}）")
 
     # ================= 事中监控 =================
-    def _trigger_breaker(self, reason: str) -> None:
-        """有事件循环 → 异步熔断（含平仓）；无循环（CLI/单测）→ 保守直标 halted（fail-closed）。"""
+    def _begin_breaker(self, reason: str, venue: str, force: bool = False) -> bool:
+        """在任何 await/任务调度前持久化暂停，消除触发到平仓之间的新仓窗口。"""
+        if venue in self._breaker_pending or (self.is_halted(venue) and not force):
+            return False
+        self.state[f"{venue}_halted"] = True
+        self.state[f"{venue}_halt_reason"] = reason
+        db.set_setting("risk_state", self.state)
+        self._breaker_pending.add(venue)
+        return True
+
+    def _trigger_breaker(self, reason: str, venue: str) -> None:
+        """立即暂停触发 venue，再异步撤单平仓；无事件循环时也不能继续开仓。"""
+        venue = self._venue(venue)
+        if not self._begin_breaker(reason, venue):
+            return
         try:
-            asyncio.get_running_loop().create_task(self.circuit_breaker(reason))
+            loop = asyncio.get_running_loop()
         except RuntimeError:
-            self.state["halted"] = True
-            self.state["halt_reason"] = reason
-            db.set_setting("risk_state", self.state)
-            log.error("风控熔断(无事件循环，保守直标): %s", reason)
+            self._breaker_pending.discard(venue)
+            log.error("风控熔断(无事件循环，保守直标，%s): %s", venue, reason)
+        else:
+            loop.create_task(self._finish_breaker(reason, venue))
 
     def on_equity(self, equity: float, avail: float | None = None, venue: str = "paper") -> None:
         """P0-4 接通：账户权益事件（OKX 轮询/WS 与 Paper 决策共用）触发自动风控：
@@ -154,8 +203,9 @@ class RiskEngine:
 
         关键：基线（峰值/日内起点）严格按 venue 分离（paper / okx），两路权益绝不混用，
         否则空账户(0.003)会被纸面初始资金(10000)判定为"回撤 100%"。
-        大额出金（单次骤降 >20%）→ 该 venue 基线重置（视为资金调整，不熔断）。"""
-        if equity <= 0:
+        权益骤降不能证明发生出金，不重置基线；已有正基线跌至零也必须参与熔断判断。"""
+        venue = self._venue(venue)
+        if not math.isfinite(equity):
             return
         pk = f"{venue}_peak_equity"
         dk = f"{venue}_day_start_equity"
@@ -163,16 +213,6 @@ class RiskEngine:
         if self.state.get(f"{venue}_day_key") != day_key:
             self.state[f"{venue}_day_key"] = day_key
             self.state[dk] = equity
-        # 大额出入金检测：单次下降 >20% → 重置该 venue 基线（不按"回撤"误熔断）
-        last = self._last_equity.get(venue)
-        if last and last > 0 and equity < last * 0.80:
-            log.warning("检测到 %s 大额权益变动（%.4f → %.4f），重置基线（按出金处理，不触发熔断）",
-                        venue, last, equity)
-            self.state[pk] = equity
-            self.state[dk] = equity
-            db.add_risk_event("baseline_reset", "warning", "reset",
-                              {"venue": venue, "prev": round(last, 4), "now": round(equity, 4)})
-        self._last_equity[venue] = equity
         peak = self.state.get(pk)
         if not peak or equity > peak:
             self.state[pk] = equity
@@ -183,41 +223,44 @@ class RiskEngine:
             if rl and rl["enabled"]:
                 warn = float(rl["params"].get("margin_ratio_warn", 0.10))
                 danger = float(rl["params"].get("margin_ratio_danger", 0.05))
-                self.state["reduce_hint"] = ratio <= warn
-                if ratio <= danger and not self.state.get("halted"):
+                self.state[f"{venue}_reduce_hint"] = ratio <= warn
+                if ratio <= danger and not self.is_halted(venue):
                     self._trigger_breaker(
-                        f"可用资金占比 {ratio:.1%} 低于危险阈值 {danger:.1%}（auto_reduce_liq）")
+                        f"可用资金占比 {ratio:.1%} 低于危险阈值 {danger:.1%}（auto_reduce_liq）", venue)
             else:
-                self.state["reduce_hint"] = False
+                self.state[f"{venue}_reduce_hint"] = False
         else:
-            self.state["reduce_hint"] = False
+            self.state[f"{venue}_reduce_hint"] = False
         # 峰值只按 venue 键维护（全局旧键已废弃，防止跨 venue 100% 误熔断）
 
         r = self._rule("max_daily_loss_pct")
-        if r and r["enabled"] and not self.state.get("halted"):
+        if r and r["enabled"] and not self.is_halted(venue):
             start = self.state.get(dk) or equity
             if start > 0 and (start - equity) / start * 100 >= float(r["params"]["pct"]):
                 self._trigger_breaker(
-                    f"日内亏损 {(start - equity) / start * 100:.2f}% 达到熔断阈值 {r['params']['pct']}%（{venue}）")
+                    f"日内亏损 {(start - equity) / start * 100:.2f}% 达到熔断阈值 {r['params']['pct']}%（{venue}）", venue)
         r = self._rule("max_drawdown_pct")
-        if r and r["enabled"] and not self.state.get("halted") and peak and peak > 0:
+        if r and r["enabled"] and not self.is_halted(venue) and peak and peak > 0:
             if (peak - equity) / peak * 100 >= float(r["params"]["pct"]):
                 self._trigger_breaker(
-                    f"账户回撤 {(peak - equity) / peak * 100:.2f}% 达到熔断阈值 {r['params']['pct']}%（{venue}）")
+                    f"账户回撤 {(peak - equity) / peak * 100:.2f}% 达到熔断阈值 {r['params']['pct']}%（{venue}）", venue)
         db.set_setting("risk_state", self.state)
 
     def on_account(self, payload: dict) -> None:
         """兼容入口（OKX AccountService.refresh 回调）：计算权益与可用资金后走 on_equity。"""
         summary = (payload or {}).get("summary") or {}
-        equity = float(summary.get("totalEq") or 0)
-        if equity <= 0:
+        if summary.get("totalEq") in (None, ""):
             return
-        avail = 0.0
+        equity = float(summary.get("totalEq") or 0)
+        avail = None
         for d in summary.get("details") or []:
             if (d.get("ccy") or "").upper() == "USDT":
-                avail += float(d.get("availBal") or d.get("cashBal") or 0)
-        if avail <= 0:
-            avail = equity
+                # 显式零可用余额不能被 cashBal 或 equity 覆盖。
+                value = d.get("availBal")
+                if value in (None, ""):
+                    value = d.get("cashBal")
+                if value not in (None, ""):
+                    avail = (avail or 0.0) + float(value)
         self.on_equity(equity, avail=avail, venue="okx")
 
     def status(self, venue: str | None = None) -> dict:
@@ -226,15 +269,16 @@ class RiskEngine:
         修复：原实现固定读 okx_* 基线 + 旧键 "day_key"，于是模拟盘模式下页面上的
         日内盈亏/回撤显示的是实盘账户的数字，day_key 也永远停在上一次写旧键的日期。
         """
-        v = venue or "okx"
+        v = self._venue(venue or "okx")
         equity, _ = self._venue_account(v)
         start = self.state.get(f"{v}_day_start_equity") or 0
         peak = self.state.get(f"{v}_peak_equity") or 0
         return {
             "venue": v,
-            "halted": self.state.get("halted", False),
-            "halt_reason": self.state.get("halt_reason", ""),
-            "reduce_hint": bool(self.state.get("reduce_hint", False)),
+            "halted": self.is_halted(v),
+            "halt_reason": self.halt_reason(v),
+            "reduce_hint": self.reduce_hint(v),
+            "breaker_in_progress": v in self._breaker_pending,
             "day_key": self.state.get(f"{v}_day_key"),
             "day_start_equity": start,
             "daily_pnl_pct": round((equity - start) / start * 100, 2) if start else 0,
@@ -245,66 +289,87 @@ class RiskEngine:
         }
 
     # ================= 熔断与 Kill Switch =================
-    async def circuit_breaker(self, reason: str) -> dict:
-        async with self._breaker_lock:
-            if self.state.get("halted"):
-                return {"already_halted": True}
-            log.error("风控熔断: %s", reason)
-            self.state["halted"] = True
-            self.state["halt_reason"] = reason
-            db.set_setting("risk_state", self.state)
-            report = await self._flatten_all(reason)
-            db.add_risk_event("circuit_breaker", "error", "liquidated+halted",
-                              {"reason": reason, "report": report})
-            event_bus.publish("risk", {"event": "circuit_breaker", "reason": reason, "report": report})
-            if self.manager:
-                await self.manager.halt_all(reason)
-            return report
+    async def circuit_breaker(self, reason: str, venue: str = "okx") -> dict:
+        venue = self._venue(venue)
+        if not self._begin_breaker(reason, venue):
+            return {"venue": venue, "already_halted": True}
+        return await self._finish_breaker(reason, venue)
 
-    async def kill_switch(self, actor: str = "user") -> dict:
-        db.add_audit(actor, "kill_switch", {}, "executing")
-        report = await self._flatten_all("Kill Switch 手动触发")
-        self.state["halted"] = True
-        self.state["halt_reason"] = "Kill Switch 手动触发"
-        db.set_setting("risk_state", self.state)
-        db.add_risk_event("kill_switch", "error", "liquidated+halted", {"report": report})
-        event_bus.publish("risk", {"event": "kill_switch", "report": report})
-        if self.manager:
-            await self.manager.halt_all("Kill Switch 手动触发")
-        db.add_audit(actor, "kill_switch", {}, json.dumps(report, ensure_ascii=False))
+    async def _finish_breaker(self, reason: str, venue: str,
+                              event: str = "circuit_breaker") -> dict:
+        try:
+            async with self._breaker_locks[venue]:
+                log.error("风控熔断(%s): %s", venue, reason)
+                manager_error = None
+                if self.manager:
+                    try:
+                        await self.manager.halt_all(reason, venue=venue)
+                    except Exception as e:
+                        manager_error = f"策略停机: {e}"
+                report = await self._flatten_all(reason, venue)
+                if manager_error:
+                    report["errors"].append(manager_error)
+                outcome = "halted_with_errors" if report["errors"] else "liquidated+halted"
+                db.add_risk_event(event, "error", outcome,
+                                  {"venue": venue, "reason": reason, "report": report})
+                event_bus.publish("risk", {"event": event, "venue": venue,
+                                           "reason": reason, "report": report})
+                return report
+        finally:
+            self._breaker_pending.discard(venue)
+
+    async def kill_switch(self, actor: str = "user", venue: str = "okx") -> dict:
+        venue = self._venue(venue)
+        reason = "Kill Switch 手动触发"
+        # 手动 Kill 可重试先前失败的平仓，但不能与正在执行的撤单平仓重叠。
+        if not self._begin_breaker(reason, venue, force=True):
+            return {"venue": venue, "already_halted": True, "breaker_in_progress": True}
+        db.add_audit(actor, "kill_switch", {"venue": venue}, "executing")
+        report = await self._finish_breaker(reason, venue, event="kill_switch")
+        db.add_audit(actor, "kill_switch", {"venue": venue}, json.dumps(report, ensure_ascii=False))
         return report
 
-    async def _flatten_all(self, reason: str) -> dict:
+    async def _flatten_all(self, reason: str, venue: str) -> dict:
         """撤全部挂单 + 全平合约持仓；单步失败重试 3 次（红线 M6-6）。"""
-        report = {"canceled": 0, "closed": 0, "errors": [], "reason": reason}
-        if not self.oms:
-            report["errors"].append("OMS 未连接")
+        venue = self._venue(venue)
+        report = {"venue": venue, "canceled": 0, "closed": 0, "errors": [], "reason": reason}
+        executor = self.paper if venue == "paper" else self.oms
+        if not executor:
+            report["errors"].append(f"{venue} 执行器未连接")
             return report
+        pending = {"canceled": ("撤单", executor.cancel_all_orders),
+                   "closed": ("平仓", executor.close_all_positions)}
+        errors = {}
         for attempt in range(3):
-            try:
-                report["canceled"] += await self.oms.cancel_all_orders()
-            except Exception as e:
-                report["errors"].append(f"撤单: {e}")
-            try:
-                closed = await self.oms.close_all_positions()
-                report["closed"] += closed
-            except Exception as e:
-                report["errors"].append(f"平仓: {e}")
-            if not report["errors"]:
+            for key, (label, action) in list(pending.items()):
+                try:
+                    report[key] += await action()
+                except Exception as e:
+                    errors[key] = f"{label}: {e}"
+                else:
+                    pending.pop(key)
+                    errors.pop(key, None)
+            if not pending:
                 break
-            await asyncio.sleep(1.0)
+            if attempt < 2:
+                await asyncio.sleep(1.0)
+        report["errors"] = list(errors.values())
         return report
 
-    async def resume(self, actor: str = "user") -> None:
-        """人工解除熔断（需在 UI 显式操作）。"""
-        self.state["halted"] = False
-        self.state["halt_reason"] = ""
-        # 按 venue 重新锚定当日基线；旧键 day_start_equity 已废弃，写它等于没写
-        self.state.pop("day_start_equity", None)
-        for v in ("okx", "paper"):
+    async def resume(self, actor: str = "user", venue: str = "okx") -> None:
+        """人工解除当前 venue 熔断，撤单平仓进行中禁止提前恢复。"""
+        v = self._venue(venue)
+        if v in self._breaker_pending:
+            raise RiskBlocked(f"{v} 正在执行撤单平仓，完成后才能恢复")
+        async with self._breaker_locks[v]:
+            if v in self._breaker_pending:
+                raise RiskBlocked(f"{v} 正在执行撤单平仓，完成后才能恢复")
+            self._migrate_legacy_state()
+            self.state[f"{v}_halted"] = False
+            self.state[f"{v}_halt_reason"] = ""
             eq, _ = self._venue_account(v)
             if eq > 0:
                 self.state[f"{v}_day_start_equity"] = eq
-        db.set_setting("risk_state", self.state)
-        db.add_audit(actor, "risk_resume", {}, "ok")
-        event_bus.publish("risk", {"event": "resumed"})
+            db.set_setting("risk_state", self.state)
+            db.add_audit(actor, "risk_resume", {"venue": v}, "ok")
+            event_bus.publish("risk", {"event": "resumed", "venue": v})

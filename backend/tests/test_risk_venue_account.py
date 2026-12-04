@@ -103,14 +103,16 @@ def test_status_reports_own_venue(fresh_db):
     assert abs(sp["day_start_equity"] - 10_000.0) < 1e-6
 
 
-def test_resume_reanchors_per_venue_baseline(fresh_db):
-    """解除熔断：按 venue 重锚当日基线（不再写已废弃的旧键）。"""
+def test_resume_reanchors_only_selected_venue_baseline(fresh_db):
+    """解除一边的熔断，另一边的旧全局暂停及基线必须保留。"""
     rb = _rb(fresh_db)
     rb.paper = FakePaper(9_000.0)
     rb.account = FakeAcct(500.0)
     rb.state["halted"] = True
-    asyncio.run(rb.resume())
-    assert rb.state["halted"] is False
+    rb.state["okx_day_start_equity"] = 600.0
+    asyncio.run(rb.resume(venue="paper"))
+    assert not rb.is_halted("paper")
+    assert rb.is_halted("okx")
     assert abs(rb.state["paper_day_start_equity"] - 9_000.0) < 1e-6
-    assert abs(rb.state["okx_day_start_equity"] - 500.0) < 1e-6
+    assert rb.state["okx_day_start_equity"] == 600.0
     assert "day_start_equity" not in rb.state, "旧键不应再被写入"

@@ -1,4 +1,4 @@
-"""本地模拟盘（Paper Trading）：OKX 真实行情 + 本地撮合，规则与费用对齐 OKX VIP0 常规费率。
+"""本地模拟盘：OKX 行情 + 本地撮合，使用明确披露的固定交易成本假设。
 
 - 现货+合约模型：USDT 现金 + 币持仓 + 杠杆持仓（多/空）。
 - 费率：SPOT maker 0.08% / taker 0.10%（OKX VIP0 常规）。
@@ -7,6 +7,7 @@
 - 事前风控（红线 R4）：与实盘共用 risk.check_pretrade。
 - 订单/成交复用 orders / trades 表（venue='paper'），前端订单页可直接展示。
 - 杠杆持仓含多空双向：buy 开多 / sell 开空 / sell+reduce 平多 / buy+reduce 平空。
+- 借币利息与永续资金费尚未计入；固定手续费并非账户实际费率，不能据此声称完整净收益。
 """
 from __future__ import annotations
 
@@ -17,6 +18,8 @@ import time
 
 from app import config, db
 from app.core import event_bus
+from app.core.trading_product import resolve_trading_product
+from app.paper.forward_validation import observe_flat_account
 from app.risk.risk_engine import RiskBlocked
 
 log = logging.getLogger("bitvault.paper")
@@ -26,6 +29,7 @@ OPEN_STATES = ("pending_submit", "live", "partially_filled")
 # OKX VIP0 常规费率（现货）
 FEE_MAKER = 0.0008
 FEE_TAKER = 0.0010
+SLIPPAGE = 0.0002
 
 PAPER_KEY = "paper_account"
 
@@ -55,6 +59,32 @@ class PaperEngine:
 
     def _save(self, acct: dict) -> None:
         db.set_setting(PAPER_KEY, acct)
+
+    def _ct_val(self, inst_id: str, record: dict | None = None) -> float:
+        """持仓/订单数量的币量乘数；旧合约记录只从有效规格恢复，不能假设一张=一币。"""
+        ins = self.data.instrument(inst_id) or {}
+        if ins.get("instType") != "SWAP" and not inst_id.endswith("-SWAP"):
+            return 1.0
+        ct_val = float((record or {}).get("ct_val") or ins.get("ctVal") or 0)
+        if ct_val <= 0:
+            raise RiskBlocked(f"{inst_id} 合约规格缺失 ctVal，无法安全结算")
+        return ct_val
+
+    def cost_model(self) -> dict:
+        """公开实际使用的成本假设；未建模的费用使用 null，绝不伪装成零费率。"""
+        return {
+            "fee_maker": FEE_MAKER, "fee_taker": FEE_TAKER, "slippage": SLIPPAGE,
+            "fee_basis": "fixed_model_not_exchange_account_rate",
+            "borrow": {"mode": "not_modelled", "annual_rate": None, "included_in_pnl": False},
+            "funding": {"mode": "not_modelled", "rate": None, "included_in_pnl": False},
+            "accounting_complete": False,
+            "limitations": [
+                "手续费为固定假设，未同步账户费率；现货、杠杆现货和永续目前使用同一费率",
+                "杠杆现货借币利息未计入，借币年利率未知；多头借计价币，空头借基础币",
+                "永续资金费未计入；市价采用固定滑点，未模拟盘口深度与部分成交",
+                "逐仓与全仓当前共用简化保证金及强平模型，未模拟借币额度与账户抵押物规则",
+            ],
+        }
 
     def reset(self, initial: float = 10000.0) -> dict:
         acct = {"usdt": initial, "coins": {}, "initial": initial, "lev_positions": []}
@@ -91,6 +121,7 @@ class PaperEngine:
             if sz <= 0 or (min_sz > 0 and sz < min_sz - 1e-12):
                 coins.pop(coin, None)
                 removed.append({"inst_id": iid, "kind": "spot", "sz": sz,
+                                "side": "long", "ct_val": 1.0, "sz_unit": "base",
                                 "reason": f"低于最小下单量 {min_sz:g}，无法卖出"})
         lev = acct.get("lev_positions") or []
         keep: list[dict] = []
@@ -116,6 +147,11 @@ class PaperEngine:
                 margin = float(lp.get("margin") or 0)
                 acct["usdt"] = float(acct.get("usdt") or 0) + margin   # 退回冻结保证金
                 removed.append({"inst_id": iid, "kind": "lev", "side": lp.get("side"), "sz": sz,
+                                "open_cl_ord_id": lp.get("cl_ord_id"),
+                                "entry_px": lp.get("entry_px"),
+                                "ct_val": self._ct_val(iid, lp),
+                                "sz_unit": "contracts" if ins.get("instType") == "SWAP" else "base",
+                                "gross_pnl": 0.0,
                                 "margin_returned": round(margin, 8), "reason": why})
             else:
                 keep.append(lp)
@@ -124,6 +160,7 @@ class PaperEngine:
             acct["lev_positions"] = keep
             self._save(acct)
             db.add_audit("system", "paper_purge_dust", {"removed": removed}, "ok")
+            observe_flat_account(acct)
             log.warning("模拟盘清理 dust 残仓：%s", removed)
         return removed
 
@@ -139,7 +176,9 @@ class PaperEngine:
             last = self.data.last_price(inst_id)
             equity += sz * last
             pos_rows.append({"inst_id": inst_id, "sz": round(sz, 8), "last": last,
-                             "notional": round(sz * last, 2), "leverage": 1})
+                             "notional": round(sz * last, 2), "leverage": 1,
+                             "td_mode": "cash", "side": "long", "ccy": None,
+                             "product_kind": "cash", "borrow": None})
         # 杠杆持仓
         for lp in acct.get("lev_positions", []):
             inst_id = lp["inst_id"]
@@ -148,21 +187,38 @@ class PaperEngine:
             entry = float(lp["entry_px"])
             lev = int(lp["leverage"])
             margin = float(lp["margin"])
+            base_sz = sz * self._ct_val(inst_id, lp)
             lp_side = lp.get("side", "long")
-            upl = (last - entry) * sz if lp_side == "long" else (entry - last) * sz
+            ins = self.data.instrument(inst_id) or {}
+            product_kind = "swap" if ins.get("instType") == "SWAP" or inst_id.endswith("-SWAP") else "margin"
+            borrow = None
+            if product_kind == "margin":
+                borrow = {
+                    "ccy": (ins.get("baseCcy") or inst_id.split("-")[0]) if lp_side == "short"
+                    else (ins.get("quoteCcy") or "USDT"),
+                    "principal": base_sz if lp_side == "short" else max(0., entry * base_sz - margin),
+                    "principal_basis": "modelled_remaining_position_debt",
+                    "annual_rate": None, "interest": None, "included_in_pnl": False,
+                }
+            upl = (last - entry) * base_sz if lp_side == "long" else (entry - last) * base_sz
             equity += margin + upl
             pos_rows.append({
                 "inst_id": inst_id, "sz": round(sz, 8), "last": last,
-                "notional": round(sz * last, 2),
+                "notional": round(base_sz * last, 2),
                 "leverage": lev, "entry_px": entry, "side": lp_side,
+                "td_mode": lp.get("td_mode") or "isolated",
+                "ccy": lp.get("ccy") or lp.get("margin_ccy"),
                 "margin": round(margin, 2),
                 "liq_px": round(float(lp["liq_px"]), 2),
                 "upl": round(upl, 4),
+                "product_kind": product_kind, "borrow": borrow,
             })
         return {
             "equity": round(equity, 2), "usdt": round(float(acct["usdt"]), 2),
             "initial": float(acct["initial"]), "positions": pos_rows,
             "pnl": round(equity - float(acct["initial"]), 2),
+            "pnl_basis": "after_trade_fees_before_borrow_interest_and_funding",
+            "cost_model": self.cost_model(),
         }
 
     # ---------- 事件驱动撮合 ----------
@@ -252,11 +308,12 @@ class PaperEngine:
             now = int(time.time() * 1000)
             clid = _new_cl_ord_id()   # F5 修复：爆仓 order 与 trade 使用同一 cl_ord_id，避免 roundtrips 丢行
             db.execute(
-                "INSERT INTO orders (cl_ord_id, inst_id, td_mode, side, ord_type, px, sz,"
-                " state, source, venue, leverage, reduce_only, created_at, updated_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (clid, inst_id, "isolated", close_side, "liquidation",
-                 close_px, sz, "filled", "autopilot:liquidation", "paper", lev, 1, now, now),
+                "INSERT INTO orders (cl_ord_id, inst_id, td_mode, side, pos_side, ord_type, px, sz,"
+                " filled_sz, avg_px, state, source, venue, leverage, reduce_only, ct_val, created_at, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (clid, inst_id, "isolated", close_side, side, "liquidation",
+                 close_px, sz, sz, close_px, "filled", "autopilot:liquidation", "paper", lev, 1,
+                 self._ct_val(inst_id, lp), now, now),
             )
             db.execute(
                 "INSERT INTO trades (ord_id, cl_ord_id, inst_id, side, px, sz, fee, instance_id, ts)"
@@ -277,6 +334,7 @@ class PaperEngine:
         if changed:
             acct["lev_positions"] = lev_positions
             self._save(acct)
+            observe_flat_account(acct)
 
     # ---------- 下单（唯一管道，接口对齐 OMS.place_intent） ----------
     async def place_intent(self, intent: dict) -> dict:
@@ -288,11 +346,27 @@ class PaperEngine:
         reduce_only = bool(intent.get("reduce_only", False))
         source = intent.get("source", "manual")
         instance_id = intent.get("instance_id")
-        leverage = int(intent.get("leverage", 1) or 1)
+        leverage = intent.get("leverage", 1) or 1
 
         ins = self.data.instrument(inst_id)
         if not ins:
             raise RiskBlocked(f"未知标的 {inst_id}")
+        acct = self.account()
+        close_pos = self._find_lev_position(
+            acct, inst_id, "short" if side == "buy" else "long") if reduce_only and intent.get("td_mode") != "cash" else None
+        if close_pos:
+            leverage = int(close_pos.get("leverage") or 1)
+        try:
+            product = resolve_trading_product(
+                ins, leverage, (close_pos.get("td_mode") or "isolated") if close_pos else intent.get("td_mode"),
+                reduce_only=reduce_only)
+        except ValueError as e:
+            raise RiskBlocked(str(e)) from None
+        leverage = product["leverage"]
+        margin_mode = product["kind"] != "cash"
+        if reduce_only and not margin_mode and side == "buy":
+            raise RiskBlocked("现金现货买入会增加持仓，不能作为减仓单提交")
+        ct_val = self._ct_val(inst_id, close_pos)
 
         last_px = self.data.last_price(inst_id)
         if last_px <= 0:
@@ -333,7 +407,7 @@ class PaperEngine:
         acct = self.account()
         coin = inst_id.replace("-USDT", "")
         fee_rate = FEE_MAKER if maker else FEE_TAKER
-        if leverage > 1:
+        if margin_mode:
             # 杠杆模式：开仓扣保证金，平仓返还保证金+盈亏
             margin = notional / leverage
             fee = notional * fee_rate
@@ -369,9 +443,9 @@ class PaperEngine:
                 if sz_base > have + 1e-9:
                     raise RiskBlocked(f"模拟账户 {coin} 持仓不足：需 {sz_base}，可用 {have}")
 
-        td_mode = "isolated" if leverage > 1 else "cash"
+        td_mode = product["td_mode"]
         # pos_side：合约模式区分多空方向，供 roundtrips 正确配对
-        if leverage > 1:
+        if margin_mode:
             if not reduce_only:
                 pos_side = "long" if side == "buy" else "short"
             else:
@@ -381,21 +455,19 @@ class PaperEngine:
         now = int(time.time() * 1000)
         order_id = db.execute(
             "INSERT INTO orders (cl_ord_id, instance_id, inst_id, td_mode, side, pos_side, ord_type,"
-            " px, sz, state, source, venue, leverage, reduce_only, created_at, updated_at)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " px, sz, state, source, venue, leverage, reduce_only, ct_val, created_at, updated_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (_new_cl_ord_id(), instance_id, inst_id, td_mode, side, pos_side, send_ord_type,
-             px, sz_base, "live", source, "paper", leverage, 1 if reduce_only else 0, now, now),
+             px, sz_base, "live", source, "paper", leverage, 1 if reduce_only else 0, ct_val, now, now),
         )
         db.add_audit(source, "paper_place", {"instId": inst_id, "side": side,
                                              "ordType": send_ord_type, "px": px, "sz": sz_base,
                                              "leverage": leverage}, "ok")
         row = db.query_one("SELECT * FROM orders WHERE id=?", (order_id,))
-        row["reduce_only"] = reduce_only   # 传递到 _fill（DB 无此列，内存注入）
 
         if send_ord_type == "ioc":
             # 市价：按最新价 ± 滑点成交（保守模拟吃单冲击）；超出保护价则压到保护价
-            SLIP = 0.0002
-            fill_px = last_px * (1 + SLIP) if side == "buy" else last_px * (1 - SLIP)
+            fill_px = last_px * (1 + SLIPPAGE) if side == "buy" else last_px * (1 - SLIPPAGE)
             if side == "buy" and fill_px > px:
                 fill_px = px
             if side == "sell" and fill_px < px:
@@ -423,11 +495,11 @@ class PaperEngine:
         maker = row["ord_type"] in ("limit", "post_only")
         fee_rate = FEE_MAKER if maker else FEE_TAKER
         try:
-            notional = self.data.calculate_notional(inst_id, sz, px)   # P0-6：SWAP×ctVal 统一口径
-        except ValueError as e:
+            ctval = self._ct_val(inst_id, row)
+            notional = round(sz * px * ctval, 8)
+        except (ValueError, RiskBlocked) as e:
             log.error("纸面成交取消（规格缺失）：%s", e)
             return
-        ctval = max(float((self.data.instrument(inst_id) or {}).get("ctVal") or 0), 1.0)
         fee = notional * fee_rate
         leverage = int(row.get("leverage", 1) or 1)
 
@@ -435,7 +507,34 @@ class PaperEngine:
         usdt = float(acct["usdt"])
         coins = acct["coins"]
 
-        if leverage > 1:
+        is_swap = (self.data.instrument(inst_id) or {}).get("instType") == "SWAP"
+        margin_mode = is_swap or row.get("td_mode") in ("isolated", "cross")
+        # 限价单提交后资金/持仓可能已被另一笔单消耗；成交时再次检查，
+        # 防止重复减仓生成负现货余额或超额返还保证金。模拟暂不部分撮合。
+        reason = ""
+        if margin_mode:
+            if row.get("reduce_only"):
+                lp = self._find_lev_position(acct, inst_id, "long" if row["side"] == "sell" else "short")
+                if not lp or sz > float(lp["sz"]) + 1e-12:
+                    reason = "成交时可减持仓不足"
+            elif notional / leverage + fee > usdt + 1e-9:
+                reason = "成交时可用保证金不足"
+        elif row["side"] == "sell":
+            if sz > float(coins.get(coin, 0)) + 1e-12:
+                reason = "成交时现金现货持仓不足"
+        elif row.get("reduce_only"):
+            reason = "现金现货买入不能作为减仓单"
+        elif notional + fee > usdt + 1e-9:
+            reason = "成交时可用现金不足"
+        if reason:
+            db.execute("UPDATE orders SET state='canceled', error_msg=?, updated_at=? WHERE id=?",
+                       (reason, int(time.time() * 1000), row["id"]))
+            updated = db.query_one("SELECT * FROM orders WHERE id=?", (row["id"],))
+            event_bus.publish("order", updated)
+            if updated["instance_id"]:
+                event_bus.publish("instance_order", updated)
+            return
+        if margin_mode:
             # ---- 杠杆模式（多空双向）----
             lev_positions = acct.get("lev_positions", [])
             reduce_only = bool(row.get("reduce_only", False))
@@ -447,6 +546,8 @@ class PaperEngine:
                 lev_positions.append({
                     "inst_id": inst_id, "coin": coin, "sz": sz, "side": "long",
                     "entry_px": px, "leverage": leverage,
+                    "ct_val": ctval,
+                    "td_mode": row.get("td_mode") or "isolated",
                     "margin": round(margin, 8), "liq_px": round(liq_px, 2),
                     "open_ts": int(time.time() * 1000),
                     "cl_ord_id": row["cl_ord_id"],
@@ -459,6 +560,8 @@ class PaperEngine:
                 lev_positions.append({
                     "inst_id": inst_id, "coin": coin, "sz": sz, "side": "short",
                     "entry_px": px, "leverage": leverage,
+                    "ct_val": ctval,
+                    "td_mode": row.get("td_mode") or "isolated",
                     "margin": round(margin, 8), "liq_px": round(liq_px, 2),
                     "open_ts": int(time.time() * 1000),
                     "cl_ord_id": row["cl_ord_id"],
@@ -524,6 +627,7 @@ class PaperEngine:
             (f"PP-{row['id']}", row["cl_ord_id"], inst_id, row["side"], px, sz, fee,
              row["instance_id"], now),
         )
+        observe_flat_account(acct)
         updated = db.query_one("SELECT * FROM orders WHERE id=?", (row["id"],))
         event_bus.publish("order", updated)
         if updated["instance_id"]:
@@ -557,3 +661,67 @@ class PaperEngine:
             except Exception as e:
                 log.warning("撤模拟单失败 %s: %s", r["cl_ord_id"], e)
         return n
+
+    async def cancel_all_orders(self) -> int:
+        """仅撤模拟盘挂单，供该 venue 的风控熔断调用。"""
+        rows = db.query(
+            f"SELECT cl_ord_id FROM orders WHERE venue='paper'"
+            f" AND state IN ({','.join('?' * len(OPEN_STATES))})", OPEN_STATES)
+        canceled = 0
+        errors = []
+        for row in rows:
+            try:
+                await self.cancel_order(row["cl_ord_id"])
+                canceled += 1
+            except Exception as e:
+                errors.append(f"{row['cl_ord_id']}: {e}")
+        if errors:
+            raise RiskBlocked("模拟盘撤单未完成：" + "; ".join(errors))
+        return canceled
+
+    async def close_all_positions(self) -> int:
+        """仅平模拟账户：合约数量转币量，并允许旧版现货杠杆仓减仓。"""
+        closed = 0
+        errors = []
+        failed_insts = set()
+        try:
+            self.purge_dust()
+        except Exception as e:
+            errors.append(f"残仓清理: {e}")
+        for lp in list(self.account().get("lev_positions") or []):
+            inst_id = lp["inst_id"]
+            try:
+                row = await self.place_intent({
+                    "inst_id": inst_id,
+                    "side": "buy" if lp.get("side", "long") == "short" else "sell",
+                    "ord_type": "market", "sz_base": float(lp["sz"]) * self._ct_val(inst_id, lp),
+                    "reduce_only": True, "leverage": int(lp.get("leverage") or 1),
+                    "source": "risk_flatten",
+                })
+                if row.get("state") != "filled":
+                    raise RiskBlocked("平仓单未完全成交")
+                closed += 1
+            except Exception as e:
+                failed_insts.add(inst_id)
+                errors.append(f"{inst_id} {lp.get('side', 'long')}: {e}")
+        for coin, sz in self.account().get("coins", {}).items():
+            if float(sz) <= 0:
+                continue
+            inst_id = f"{coin}-USDT"
+            # 同标的旧杠杆仓失败时，避免 cash 平仓意图误减该旧仓。
+            if inst_id in failed_insts:
+                continue
+            try:
+                row = await self.place_intent({
+                    "inst_id": inst_id, "side": "sell", "ord_type": "market",
+                    "sz_base": float(sz), "reduce_only": True, "leverage": 1,
+                    "source": "risk_flatten",
+                })
+                if row.get("state") != "filled":
+                    raise RiskBlocked("平仓单未完全成交")
+                closed += 1
+            except Exception as e:
+                errors.append(f"{inst_id} cash: {e}")
+        if errors:
+            raise RiskBlocked("模拟盘平仓未完成：" + "; ".join(errors))
+        return closed

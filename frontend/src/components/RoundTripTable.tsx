@@ -38,10 +38,11 @@ export default function RoundTripTable({ venue, pageSize = 10 }: { venue: 'paper
   }, [refresh]);
 
   const closed = [...(data?.closed ?? [])].reverse(); // 最新平仓在前
-  const pnlSum = closed.reduce((a, r) => a + (r.pnl || 0), 0);
-  const feeSum = closed.reduce((a, r) => a + (r.fee || 0), 0);
-  const wins = closed.filter((r) => r.pnl > 0).length;
-  const winRate = closed.length ? (wins / closed.length) * 100 : 0;
+  const verified = closed.filter(r => r.accounting_complete !== false && r.pnl != null && r.fee != null);
+  const pnlSum = verified.reduce((a, r) => a + r.pnl!, 0);
+  const feeSum = verified.reduce((a, r) => a + r.fee!, 0);
+  const wins = verified.filter((r) => r.pnl! > 0).length;
+  const winRate = verified.length ? (wins / verified.length) * 100 : 0;
 
   return (
     <div>
@@ -54,46 +55,48 @@ export default function RoundTripTable({ venue, pageSize = 10 }: { venue: 'paper
       </div>
       <Row gutter={16} style={pad}>
         <Col xs={8} md={4}>
-          <Statistic title="已平仓" value={data?.total ?? 0} suffix="笔" loading={loading} />
+          <Statistic title="完整交易" value={data?.total ?? 0} suffix="轮" loading={loading} />
         </Col>
         <Col xs={8} md={5}>
-          <Statistic title="累计净收入" value={pnlSum} precision={4} suffix="USDT"
+          <Statistic title="交易净收益（最近200轮，未计持仓成本）" value={pnlSum} precision={4} suffix="USDT"
             valueStyle={{ color: pnlColor(pnlSum) || undefined }} loading={loading} />
         </Col>
         <Col xs={8} md={5}>
-          <Statistic title="累计资费" value={feeSum} precision={4} suffix="USDT" loading={loading} />
+          <Statistic title="已核算轮次交易费" value={feeSum} precision={4} suffix="USDT" loading={loading} />
         </Col>
         <Col xs={8} md={4}>
-          <Statistic title="胜率" value={winRate} precision={1} suffix="%" loading={loading} />
+          <Statistic title={`胜率（${verified.length}轮已核算）`} value={verified.length ? winRate : '--'} precision={1} suffix="%" loading={loading} />
         </Col>
         <Col xs={16} md={6}>
-          <Statistic title="未平仓" value={data?.open_qty ?? 0} precision={6}
-            suffix={data && data.open_qty > 1e-9 ? `BTC @ ${fmtPx(data.open_avg_px)}` : ''} loading={loading} />
+          <Statistic title="未平仓交易" value={data?.open_rounds?.length ?? 0} suffix="轮" loading={loading} />
         </Col>
       </Row>
+      {verified.length < closed.length && <div style={pad}>部分轮次费用币种或规格待核对，暂不计入收益和胜率。</div>}
+      <div style={{ ...pad, color: '#8c8c8c', fontSize: 12 }}>每轮合并分批平仓；已核算表示成交与交易费资料齐全，以上收益未计借币利息及资金费。</div>
       <Table
         style={{ marginTop: 8, padding: '0 16px 8px' }}
         size="small"
-        rowKey={(r: RoundTrip) => `${r.open_ts}-${r.close_ts}-${r.open_px}`}
+        rowKey={(r: RoundTrip) => r.round_id || `${r.inst_id}-${r.side}-${r.open_ts}-${r.close_ts}-${r.open_px}`}
         dataSource={closed}
         loading={loading}
-        rowClassName={(r: RoundTrip) => (r.pnl > 0 ? 'rt-profit' : r.pnl < 0 ? 'rt-loss' : '')}
+        rowClassName={(r: RoundTrip) => (r.pnl != null && r.pnl > 0 ? 'rt-profit' : r.pnl != null && r.pnl < 0 ? 'rt-loss' : '')}
         pagination={closed.length > pageSize ? { pageSize, size: 'small' } : false}
         locale={{ emptyText: <Empty description="暂无已平仓交易" style={{ padding: 30 }} /> }}
         columns={[
           { title: '平仓时间', dataIndex: 'close_ts', width: 150, render: fmtTime },
+          { title: '币种', dataIndex: 'inst_id', width: 120 },
           { title: '方向', dataIndex: 'side', width: 60, render: (s: string) => (
             <Tag color={s === 'short' ? 'red' : 'green'}>{s === 'short' ? '空' : '多'}</Tag>
           ) },
           { title: '开仓价', dataIndex: 'open_px', width: 100, render: fmtPx },
           { title: '平仓价', dataIndex: 'close_px', width: 100, render: fmtPx },
           { title: '数量', dataIndex: 'sz', width: 90, render: (v: number) => v?.toFixed(6) },
-          { title: '资费', dataIndex: 'fee', width: 90, render: (v: number) => <span style={{ color: '#8c8c8c' }}>-{v?.toFixed(4)}</span> },
-          { title: '净收入', dataIndex: 'pnl', width: 110, render: (v: number) => (
-            <span style={{ color: pnlColor(v) || undefined }}>{v > 0 ? '+' : ''}{v?.toFixed(4)}</span>
+          { title: '交易费', dataIndex: 'fee', width: 90, render: (v: number | null) => <span style={{ color: '#8c8c8c' }}>{v == null ? '待核对' : v.toFixed(4)}</span> },
+          { title: '交易净收益', dataIndex: 'pnl', width: 110, render: (v: number | null) => (
+            v == null ? <Tag>待核对</Tag> : <span style={{ color: pnlColor(v) || undefined }}>{v > 0 ? '+' : ''}{v.toFixed(4)}</span>
           ) },
-          { title: '收益率', dataIndex: 'pnl_pct', width: 90, render: (v: number) => (
-            <span style={{ color: pnlColor(v) || undefined }}>{v > 0 ? '+' : ''}{((v || 0) * 100).toFixed(2)}%</span>
+          { title: '收益率', dataIndex: 'pnl_pct', width: 90, render: (v: number | null) => (
+            v == null ? '待核对' : <span style={{ color: pnlColor(v) || undefined }}>{v > 0 ? '+' : ''}{(v * 100).toFixed(2)}%</span>
           ) },
           { title: '持仓', dataIndex: 'hold_s', width: 80, render: fmtHold },
           { title: '来源', dataIndex: 'source', width: 90, render: (s: string) => fmtSource(s) },

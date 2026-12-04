@@ -6,6 +6,8 @@ import { ThunderboltOutlined, ExperimentOutlined, FireFilled } from '@ant-design
 import { useAppStore } from '../store/useAppStore';
 import { getBrainStatus, startAutopilot, stopAutopilot, setVenue as apiSetVenue } from '../api/endpoints';
 import InstrumentSelect from './InstrumentSelect';
+import { tradingProductLabel } from '../utils/tradingProduct';
+import type { BrainStatus } from '../api/types';
 
 export default function HeaderControl() {
   const { message } = App.useApp();
@@ -14,6 +16,8 @@ export default function HeaderControl() {
   const venue = useAppStore((s) => s.venue);
   const setVenue = useAppStore((s) => s.setVenue);
   const hasKey = useAppStore((s) => s.hasKey);
+  const instId = useAppStore((s) => s.instId);
+  const [brain, setBrain] = useState<BrainStatus | null>(null);
   const [toggling, setToggling] = useState(false);
   const [switching, setSwitching] = useState(false);
 
@@ -22,6 +26,7 @@ export default function HeaderControl() {
     const poll = async () => {
       try {
         const s = await getBrainStatus();
+        setBrain(s);
         setAutopilotOn(!!s.enabled);
         if (s.venue) setVenue(s.venue);   // autopilot 实际执行模式可能被后端兜底改回 paper，这里同步
       } catch { /* ignore */ }
@@ -62,13 +67,14 @@ export default function HeaderControl() {
       setVenue(r.venue);
       // 切换后立即拉取新 venue 的 autopilot 状态（各 venue 独立配置）
       const s = await getBrainStatus();
+      setBrain(s);
       setAutopilotOn(!!s.enabled);
       if (r.fallback) {
         message.warning('实盘未就绪，已留在模拟模式');
       } else if (r.venue === 'okx') {
-        message.success(`已切换到实盘模式 · 真实资金（自动驾驶：${s.enabled ? '运行中' : '已刹车'} · ${s.mode === 'sprint' ? '冲刺' : '稳健'} ${s.leverage}x）`);
+        message.success(`已切换到实盘模式 · 真实资金（自动驾驶：${s.enabled ? '运行中' : '已刹车'} · ${tradingProductLabel(s.inst_id, s.leverage)} ${s.leverage}x）`);
       } else {
-        message.success(`已切换到模拟模式 · 虚拟资金（自动驾驶：${s.enabled ? '运行中' : '已刹车'} · ${s.mode === 'sprint' ? '冲刺' : '稳健'} ${s.leverage}x）`);
+        message.success(`已切换到模拟模式 · 虚拟资金（自动驾驶：${s.enabled ? '运行中' : '已刹车'} · ${tradingProductLabel(s.inst_id, s.leverage)} ${s.leverage}x）`);
       }
     } catch (e: any) {
       message.error('切换失败：' + (e?.message || '未知错误'));
@@ -79,7 +85,7 @@ export default function HeaderControl() {
 
   const apTooltip = venue === 'okx'
     ? '自动驾驶在实盘运行：用真实资金按规则下单（踩油门就走、踩刹车就停）'
-    : '自动驾驶在模拟盘运行：虚拟资金、真实行情与费率（踩油门就走、踩刹车就停）';
+    : '自动驾驶在模拟盘运行：虚拟资金、真实行情和固定交易成本；借币利息与资金费未计入';
 
   return (
     <Space size="middle" align="center">
@@ -87,6 +93,12 @@ export default function HeaderControl() {
       <Tooltip title="驾驶标的：切换后该标的行情/预测跟随；有持仓时旧仓位继续托管，autopilot 自动刹车需手动开启">
         <InstrumentSelect switcher />
       </Tooltip>
+
+      {brain && (
+        <Tooltip title="杠杆调整保证金需求，下单金额由风险预算和单笔上限决定">
+          <Tag style={{ margin: 0 }}>{tradingProductLabel(instId, brain.leverage)} {brain.leverage}x</Tag>
+        </Tooltip>
+      )}
 
       {/* 自动驾驶开关（跟随当前模式） */}
       <Tooltip title={apTooltip}>

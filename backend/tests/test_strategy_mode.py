@@ -1,8 +1,13 @@
 # 实验开关（strategy_mode）回归：
 # official = 生产行为 100% 不变；research_pullback 仅放开 pullback 准入，后链全复用。
 import json
+from types import SimpleNamespace
+
+import pytest
+from fastapi import HTTPException
 
 from app.brain.autopilot import _setup_gate, _format_dec_report, Autopilot
+from app.brain.signal_engine import RESEARCH_PULLBACK_HTF
 from conftest import FakeRisk
 
 
@@ -41,6 +46,29 @@ def test_config_defaults_official():
     assert '"strategy_mode": "official"' in src
 
 
+@pytest.mark.asyncio
+async def test_htf_experiment_config_and_start_are_paper_only(fresh_db, monkeypatch):
+    from unittest.mock import AsyncMock
+    from app.api.routes import autopilot_start, brain_update_config
+
+    brain = Autopilot(FakeData(), None, FakeRisk())
+    svc = SimpleNamespace(venue="paper", brain=brain, risk=brain.risk)
+    brain.bind_svc(svc)
+    monkeypatch.setattr(brain, "start", AsyncMock())
+    req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(svc=svc)))
+    config = {"strategy_mode": RESEARCH_PULLBACK_HTF}
+    assert (await brain_update_config(req, config))["config"]["enabled"] is False
+    assert (await autopilot_start(req))["config"]["strategy_mode"] == RESEARCH_PULLBACK_HTF
+    svc.venue = "okx"
+    for endpoint in (brain_update_config, autopilot_start):
+        with pytest.raises(HTTPException) as error:
+            await endpoint(req, config)
+        assert error.value.status_code == 400
+    assert brain.config()["strategy_mode"] == "official" and not brain.config()["enabled"]
+    assert fresh_db.get_setting("autopilot_config_paper")["strategy_mode"] == RESEARCH_PULLBACK_HTF
+    brain.start.assert_awaited_once()
+
+
 def test_autopilot_status_exposes_mode():
     ap = Autopilot.__new__(Autopilot)
     ap.svc = type("S", (), {"venue": "paper", "inst_id": "BTC-USDT"})()
@@ -64,17 +92,25 @@ def test_journal_columns_include_mode_and_guards(fresh_db):
     assert "guards_json" in cols
 
 
-def test_wait_payload_records_block_layer():
-    """NO TRADE 必须记录卡在哪一层（数据/陈旧/未就绪/持仓/节流/准入或守卫）。"""
-    from app.brain import autopilot as ap_mod
-    sig = {"strategy_mode": "official"}
-    # 直接验证 _log_wait 生成的 payload 结构与 reason 分层文案
+def test_wait_payload_records_block_layer(fresh_db):
+    """Exercise decisions; source layout is not a behavioral contract."""
     import asyncio
-    v = ap_mod._setup_gate  # 确保模块可导入
-    assert v is not None
-    # 主 wait 路径的 block_layer 在 _decide_and_act 中写为 setup_or_gate（text 校验）
-    src = __import__("inspect").getsource(ap_mod.Autopilot._decide_and_act)
-    assert '"block_layer": "setup_or_gate"' in src
-    for lay in ('"data_insufficient"', '"stale_data"', '"live_not_ready"',
-                '"has_position"', '"throttle"'):
-        assert lay in src, f"缺少卡层 {lay}"
+    import json
+    import time
+    from conftest import FakeRisk
+    from app.paper.paper_engine import PaperEngine
+    from test_position_dust import FakeData, ETH, _ap, _fund
+    _fund(fresh_db)
+    data = FakeData([ETH], last=2600)
+    ap = _ap(data, PaperEngine(data, FakeRisk()))
+    ap._htf_context = lambda period: ("range", "range")
+    ap._htf_d1 = lambda period: "range"
+    now = int(time.time()*1000)
+    bars = [{"ts":now-(65-i)*300000,"o":2600,"h":2602,"l":2598,"c":2600,"vol":100} for i in range(65)]
+    for expected, candles in [("data_insufficient", []), ("stale_data", bars[:-5]), ("setup_or_gate", bars)]:
+        ap._recent_candles = lambda period: candles
+        asyncio.run(ap._decide_and_act())
+        row = fresh_db.query_one("SELECT payload_json FROM signals ORDER BY id DESC LIMIT 1")
+        assert json.loads(row["payload_json"])["block_layer"] == expected
+        assert not ap._deciding
+    assert fresh_db.query_one("SELECT COUNT(*) n FROM orders")["n"] == 0

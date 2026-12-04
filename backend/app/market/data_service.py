@@ -89,6 +89,7 @@ class DataService:
                     "minSz": float(r["minSz"]),
                     "tickSz": float(r["tickSz"]),
                     "ctVal": float(r.get("ctVal") or 0),
+                    "lever": r.get("lever"),
                     "settleCcy": r.get("settleCcy") or "",
                     "state": r.get("state"),
                 }
@@ -120,6 +121,7 @@ class DataService:
                 "quoteCcy": "USDT", "baseCcy": inst_id.replace("-SWAP", "").split("-")[0],
                 "lotSz": 0.0001, "minSz": 0.0001, "tickSz": 0.01,
                 "ctVal": 0.0, "settleCcy": "USDT" if is_swap else "",
+                "lever": None,  # 未同步规格不能当作允许杠杆借币
                 "state": "live",
             }
         return out

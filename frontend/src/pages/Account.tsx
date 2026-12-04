@@ -7,17 +7,21 @@ import {
 import { ReloadOutlined } from '@ant-design/icons';
 import { useNavigate } from 'react-router-dom';
 import RoundTripTable from '../components/RoundTripTable';
+import PaperCostNotice from '../components/PaperCostNotice';
+import PaperForwardCheck from '../components/PaperForwardCheck';
 import { useAppStore } from '../store/useAppStore';
 import { useAccountStore } from '../store/useAccountStore';
 import {
   getAccountSummary, getPaperAccount, resetPaperAccount,
 } from '../api/endpoints';
 import { fmtPx, pnlColor } from '../utils/format';
+import { tradingProductLabel, livePositionDisplay } from '../utils/tradingProduct';
 import type { PaperAccount } from '../api/types';
 
 interface PosRow {
-  key: string; inst: string; dir: '多' | '空'; sz: number;
+  key: string; inst: string; dir: '多' | '空' | '待确认'; sz: number | null; unit: string;
   openPx: number | null; markPx: number; upl: number | null;
+  product?: string; borrow?: string;
 }
 
 export default function Account() {
@@ -65,7 +69,7 @@ export default function Account() {
 
   // 统一取数（按模式切换数据源）
   const equity = isPaper ? (paper?.equity ?? 0) : (summary?.totalEq ?? 0);
-  const marginUsed = isPaper ? 0
+  const marginUsed = isPaper ? (paper?.positions ?? []).reduce((a, p) => a + (p.margin || 0), 0)
     : positions.reduce((a, p) => a + (p.notionalUsd || 0) / (Number(p.lever) || 1 || 1), 0);
   const available = isPaper ? (paper?.usdt ?? 0) : Math.max(0, (summary?.totalEq ?? 0) - marginUsed);
   const pnl = isPaper
@@ -76,14 +80,23 @@ export default function Account() {
 
   // 统一持仓行（模拟现货无开仓价/未实现 → '--'）
   const posRows: PosRow[] = isPaper
-    ? (paper?.positions ?? []).map((p) => ({
-        key: p.inst_id, inst: p.inst_id, dir: '多' as const, sz: p.sz,
-        openPx: null, markPx: p.last, upl: null,
+    ? (paper?.positions ?? []).map((p, i) => ({
+        key: `${p.inst_id}:${p.side || 'long'}:${i}`, inst: p.inst_id, dir: (p.side === 'short' ? '空' : '多') as '多' | '空', sz: p.sz,
+        unit: p.inst_id.endsWith('-SWAP') ? '张' : p.inst_id.split('-')[0],
+        openPx: p.entry_px ?? null, markPx: p.last, upl: p.upl ?? null,
+        product: p.product_kind ? ({ cash: '现货', margin: '杠杆现货', swap: '永续合约' }[p.product_kind])
+          : tradingProductLabel(p.inst_id, p.leverage),
+        borrow: p.borrow ? `${p.borrow.principal.toFixed(6)} ${p.borrow.ccy}（未计息）` : '—',
       }))
-    : positions.map((p) => ({
-        key: p.instId + (p.posSide || ''), inst: p.instId, dir: (p.pos > 0 ? '多' : '空') as '多' | '空',
-        sz: Math.abs(p.pos), openPx: p.avgPx, markPx: p.markPx, upl: p.upl,
-      }));
+    : positions.map((p, i) => {
+        const display = livePositionDisplay(p);
+        return {
+          key: p.posId || `${p.instId}:${p.mgnMode}:${p.posSide}:${p.posCcy}:${i}`, inst: p.instId,
+          dir: display.dir, sz: display.size, unit: display.unit, product: display.product,
+          openPx: p.avgPx, markPx: p.markPx, upl: p.upl,
+          borrow: p.liabCcy ? `${(p.liab || 0).toFixed(6)} ${p.liabCcy} + 利息 ${(p.interest || 0).toFixed(6)}` : '—',
+        };
+      });
 
   const doReset = async () => {
     await resetPaperAccount(paper?.initial || 10000);
@@ -95,7 +108,7 @@ export default function Account() {
     <div>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
         <Typography.Text type="secondary">
-          {isPaper ? '本地模拟盘 · 虚拟 USDT · 真实行情与费率' : 'OKX 实盘账户 · 真实资金'}
+          {isPaper ? '本地模拟盘 · 虚拟 USDT · 真实行情与固定成本假设' : 'OKX 实盘账户 · 真实资金'}
         </Typography.Text>
         <Space>
           <Button icon={<ReloadOutlined />} loading={loading} onClick={refresh}>刷新</Button>
@@ -112,6 +125,9 @@ export default function Account() {
         </Space>
       </div>
 
+      {isPaper && <PaperCostNotice model={paper?.cost_model} />}
+      {isPaper && <PaperForwardCheck />}
+
       <Row gutter={16}>
         <Col xs={12} md={6}>
           <Card size="small"><Statistic title="权益" value={equity} precision={2} suffix="USDT" loading={loading} /></Card>
@@ -121,7 +137,7 @@ export default function Account() {
         </Col>
         <Col xs={12} md={6}>
           <Card size="small">
-            <Statistic title="累计盈亏" value={pnl} precision={2}
+            <Statistic title={isPaper ? '累计盈亏（未计持仓成本）' : '累计盈亏'} value={pnl} precision={2}
               suffix={isPaper ? `(${pnlPct.toFixed(2)}%)` : ''}
               valueStyle={{ color: pnlColor(pnl) || undefined }} loading={loading} />
           </Card>
@@ -137,8 +153,10 @@ export default function Account() {
           locale={{ emptyText: <Empty description={isPaper ? '无持仓（自动驾驶在模拟盘开仓后此处显示）' : '无持仓'} style={{ padding: 30 }} /> }}
           columns={[
             { title: '标的', dataIndex: 'inst', width: 120 },
-            { title: '方向', dataIndex: 'dir', width: 60, render: (d: string) => <Tag color={d === '多' ? 'red' : 'green'}>{d}</Tag> },
-            { title: '数量', dataIndex: 'sz', render: (v: number) => v?.toFixed(6) },
+            { title: '方向', dataIndex: 'dir', width: 60, render: (d: string) => <Tag color={d === '多' ? 'red' : d === '空' ? 'green' : undefined}>{d}</Tag> },
+            { title: '产品', dataIndex: 'product' },
+            { title: isPaper ? '模型借币本金' : '借币本金 / 应计利息', dataIndex: 'borrow' },
+            { title: '数量', dataIndex: 'sz', render: (v: number | null, r: PosRow) => v == null ? '待确认' : `${v.toFixed(6)} ${r.unit}` },
             { title: '开仓价', dataIndex: 'openPx', render: (v: number | null) => v ? fmtPx(v) : '--' },
             { title: '标记价', dataIndex: 'markPx', render: fmtPx },
             { title: '未实现盈亏', dataIndex: 'upl', render: (v: number | null) => v == null ? '--' : <span style={{ color: pnlColor(v) || undefined }}>{v.toFixed(2)}</span> },
@@ -146,7 +164,7 @@ export default function Account() {
         />
       </Card>
 
-      <Card size="small" title="交易闭环（开仓价 / 平仓价 / 资费 / 净收入）" style={{ marginTop: 16 }} styles={{ body: { padding: 0 } }}>
+      <Card size="small" title="完整交易（开仓价 / 平仓价 / 交易费 / 交易净收益）" style={{ marginTop: 16 }} styles={{ body: { padding: 0 } }}>
         <RoundTripTable key={venue} venue={venue} />
       </Card>
     </div>

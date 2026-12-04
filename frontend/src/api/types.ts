@@ -9,6 +9,25 @@ export interface PaperPosition {
   sz: number;
   last: number;
   notional: number;
+  leverage?: number;
+  side?: 'long' | 'short';
+  entry_px?: number;
+  margin?: number;
+  upl?: number;
+  product_kind?: 'cash' | 'margin' | 'swap';
+  td_mode?: 'cash' | 'isolated' | 'cross';
+  ccy?: string | null;
+  borrow?: { ccy: string; principal: number; annual_rate: number | null; interest: number | null } | null;
+}
+
+export interface PaperCostModel {
+  fee_maker: number;
+  fee_taker: number;
+  slippage: number;
+  borrow: { mode: string; annual_rate: number | null; included_in_pnl: boolean };
+  funding: { mode: string; rate: number | null; included_in_pnl: boolean };
+  accounting_complete: boolean;
+  limitations?: string[];
 }
 
 export interface PaperAccount {
@@ -17,6 +36,21 @@ export interface PaperAccount {
   initial: number;
   positions: PaperPosition[];
   pnl: number;
+  pnl_basis?: string;
+  cost_model?: PaperCostModel;
+}
+
+export interface PaperForwardValidation {
+  state: 'not_started' | 'awaiting_fills' | 'open' | 'verified' | 'mismatch' | 'incomplete' | 'account_reset';
+  baseline?: { started_at: number; opening_cash: number };
+  fill_count?: number;
+  closed_rounds?: number;
+  realized_gross?: number | null;
+  opening_fees?: number | null;
+  closing_fees?: number | null;
+  net_pnl?: number | null;
+  flat_cash_change?: number | null;
+  difference?: number | null;
 }
 
 // ---------- 决策大脑 ----------
@@ -32,6 +66,7 @@ export interface ManagedPos {
 }
 
 export interface BrainStatus {
+  cost_model?: PaperCostModel;
   enabled: boolean;
   running: boolean;
   inst_id: string;
@@ -163,6 +198,12 @@ export interface AccountSummary {
 
 export interface Position {
   instId: string;
+  instType?: string;
+  posId?: string;
+  posCcy?: string;
+  liabCcy?: string;
+  liab?: number;
+  interest?: number;
   posSide?: string | null;
   pos: number;
   avgPx: number;
@@ -228,6 +269,7 @@ export interface TradeRecord {
 
 // 交易闭环（FIFO 开平配对，/api/roundtrips）
 export interface RoundTrip {
+  round_id?: string;
   inst_id: string;
   side: string;
   sz: number;
@@ -235,9 +277,10 @@ export interface RoundTrip {
   close_ts: number;
   open_px: number;
   close_px: number;
-  fee: number;      // 双边资费合计
-  pnl: number;      // 净收入（已扣双边费）
-  pnl_pct: number;  // 净收益率（相对开仓成本）
+  fee: number | null;      // 双边交易费合计；币种未知不能冒充 USDT
+  pnl: number | null;
+  pnl_pct: number | null;
+  accounting_complete?: boolean;
   source: string;
   hold_s: number;   // 持仓秒数
 }
@@ -247,6 +290,8 @@ export interface RoundTripSummary {
   total: number;
   open_qty: number;
   open_avg_px: number;
+  open_rounds?: Array<{ inst_id: string; side: string; remaining_sz: number }>;
+  accounting_complete?: boolean;
 }
 
 export type InstanceStatus =

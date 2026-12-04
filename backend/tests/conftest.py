@@ -41,3 +41,12 @@ class FakeRisk:
     def check_pretrade(self, **kw):
         self.calls.append(kw)
         return None
+
+    def is_halted(self, venue="okx"):
+        return self.state.get("halted", False)
+
+    def halt_reason(self, venue="okx"):
+        return self.state.get("halt_reason", "")
+
+    def reduce_hint(self, venue="okx"):
+        return self.state.get("reduce_hint", False)

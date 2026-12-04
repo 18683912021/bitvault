@@ -8,8 +8,9 @@
 - ATR trailing 本根更新、下一根生效（消除 bar 内高低点顺序的乐观假设）
 - HTF(4H/1H) 只用"当前 bar 收盘时刻之前已收盘"的 HTF bar 计算 trend
 
-成本模型（SPOT，与 signal_engine 常量一致）：
-- taker 手续费 0.10%/边；滑点 0.02%/边；SPOT 无资金费率（funding=0）
+成本模型（与 signal_engine 默认交易成本一致）：
+- taker 手续费 0.10%/边；滑点 0.02%/边；无借币利息或永续资金费模型
+- 空头属于假想卖空评估，缺少借币成本，不能作为完整杠杆现货净收益
 - 单位成本含买入费（与 paper 引擎现金法一致），realized/expectancy 天然含费
 
 参数：BTParams 可覆盖 signal_engine 常量（Walk-Forward 参数稳定区扫描用）。
@@ -22,6 +23,7 @@ from dataclasses import dataclass, asdict, field
 
 from app.brain import signal_engine as se
 from app.brain.factor_engine import compute_factors, trend_of
+from app.core.trade_costs import net_breakeven_trigger, round_trip_pnl
 
 WARMUP = 120          # 与 autopilot LIMIT 120 一致
 PERIOD_MS = {"5m": 300_000, "15m": 900_000, "1H": 3_600_000, "4H": 14_400_000, "1D": 86_400_000}
@@ -44,12 +46,12 @@ class BTParams:
     cost_cover_x: float = 4.0
     sl_atr_trend: float = 1.8
     sl_atr_range: float = 1.2
-    tp1_r: float = 1.0
-    tp1_pct: float = 0.25
-    tp2_r: float = 2.0
-    tp2_pct: float = 0.35
-    tp3_r: float = 3.0
-    trail_atr: float = 2.5
+    tp1_r: float = se.TP1_R
+    tp1_pct: float = se.TP1_PCT
+    tp2_r: float = se.TP2_R
+    tp2_pct: float = se.TP2_PCT
+    tp3_r: float = se.TP3_R
+    trail_atr: float = se.TRAIL_ATR
     time_stop_bars: int = 120
     risk_pct: float = 0.01   # P1-1 与实盘 RISK_PER_TRADE_PCT=1% 对齐（原 0.5%）
     cooldown_bars: int = 3         # 15min / 5m
@@ -61,6 +63,12 @@ class BTParams:
     signal_exit_only_loss: bool = False  # True: Signal Exit 仅在浮亏时触发（实验 B）
     signal_exit_bars: int = 1   # P1-1 与实盘一致（单根确认）
     setup_filter: str = "breakout_retest"   # P1-1 与实盘默认一致（仅突破回踩）
+    strategy_mode: str = "official"
+    enable_trend_continuation: bool = True
+    min_trend_adx: float = 0.0
+    tc_momentum_min: int = 0
+    net_breakeven: bool = True
+    symbol: str = "BTC-USDT"
     fee_taker: float = 0.001
     slippage: float = 0.0002
     initial_equity: float = 10_000.0
@@ -73,7 +81,10 @@ def _apply_params(p: BTParams) -> dict:
         "SCORE_MIN": se.SCORE_MIN, "RR_MIN": se.RR_MIN,
         "COST_COVER_X": se.COST_COVER_X, "SL_ATR_TREND": se.SL_ATR_TREND,
         "SL_ATR_RANGE": se.SL_ATR_RANGE, "RISK_PER_TRADE_PCT": se.RISK_PER_TRADE_PCT,
+        "ROUNDCOST_PCT": se.ROUNDCOST_PCT, "WEIGHTED_TP_R": se.WEIGHTED_TP_R,
     }
+    se.ROUNDCOST_PCT = 2 * (p.fee_taker + p.slippage)
+    se.WEIGHTED_TP_R = p.tp1_r * p.tp1_pct + p.tp2_r * p.tp2_pct + p.tp3_r * (1 - p.tp1_pct - p.tp2_pct)
     se.SCORE_MIN = int(p.score_min)
     se.RR_MIN = float(p.rr_min)
     se.COST_COVER_X = float(p.cost_cover_x)
@@ -85,12 +96,8 @@ def _apply_params(p: BTParams) -> dict:
 
 def _restore_params(orig: dict) -> None:
     """回测结束后恢复 signal_engine 模块常量（防止污染实盘）。"""
-    se.SCORE_MIN = orig["SCORE_MIN"]
-    se.RR_MIN = orig["RR_MIN"]
-    se.COST_COVER_X = orig["COST_COVER_X"]
-    se.SL_ATR_TREND = orig["SL_ATR_TREND"]
-    se.SL_ATR_RANGE = orig["SL_ATR_RANGE"]
-    se.RISK_PER_TRADE_PCT = orig["RISK_PER_TRADE_PCT"]
+    for name, value in orig.items():
+        setattr(se, name, value)
 
 
 def _macd_hist_lite(closes: list[float]) -> float:
@@ -133,6 +140,8 @@ class _Pos:
     atr_abs: float = 0.0
     meta: dict = field(default_factory=dict)
     fees_paid: float = 0.0
+    realized_gross: float = 0.0
+    realized_net: float = 0.0
 
 
 class _Sim:
@@ -173,11 +182,14 @@ class _Sim:
             pos.fees_paid += fee
             realized = proceeds - fee - pos.unit_cost * qty
             self.cash += proceeds - fee
+        pos.realized_gross += (pos.entry - px if is_short else px - pos.entry) * qty
+        pos.realized_net += realized
+        self.slip_total += qty * px * self.p.slippage
         pos.qty -= qty
         m = pos.meta
         rd = pos.risk_dist
         rec = {
-            "timestamp": ts, "symbol": "BTC-USDT",
+            "timestamp": ts, "symbol": self.p.symbol,
             "side": "SHORT" if is_short else "LONG",
             "round_id": pos.round_id,
             "regime": m.get("regime"), "entry": round(pos.entry, 2),
@@ -190,23 +202,22 @@ class _Sim:
             "htf_4h": m.get("htf_4h"), "htf_1h": m.get("htf_1h"),
             "setup": m.get("setup"), "sl_basis": m.get("sl_basis"),
             "exitReason": reason, "exitPrice": round(px, 2),
-            "pnl": round(realized, 4),
-            "fee_close": round(fee, 4), "fee_open_share": round(m.get("fee_open", 0.0), 4),
+            "pnl": realized,
+            "fee_close": fee, "fee_open_share": m.get("fee_open", 0.0) * qty / m["qty0"],
             "funding": 0.0,
             "slippage_est": round((qty * px + qty * pos.entry) * self.p.slippage, 4),
-            "mfe_r": round((pos.mfe_px - pos.entry) / rd, 3) if rd > 0 else 0,
-            "mae_r": round((pos.mae_px - pos.entry) / rd, 3) if rd > 0 else 0,
+            "mfe_r": round(((pos.entry - pos.mfe_px) if is_short else (pos.mfe_px - pos.entry)) / rd, 3) if rd > 0 else 0,
+            "mae_r": round(((pos.entry - pos.mae_px) if is_short else (pos.mae_px - pos.entry)) / rd, 3) if rd > 0 else 0,
             "holdingBars": self._i - pos.entry_i,
             "holdingTimeMin": round((ts - pos.entry_ts) / 60_000, 1),
         }
         self.journal.append(rec)
         if close_pos:
-            self.loss_streak = self.loss_streak + 1 if realized < 0 else 0
+            self.loss_streak = self.loss_streak + 1 if round_trip_pnl(pos.realized_net) < 0 else 0
             self.last_close_i = self._i
             n = int(self.p.loss_pause_n)
             if n > 0 and self.loss_streak >= n:
                 self.sleep_until_i = self._i + int(self.p.loss_pause_bars)
-                self.loss_streak = 0
             self.pos = None
         return realized
 
@@ -215,7 +226,7 @@ class _Sim:
                  side: str = "long") -> None:
         is_short = side == "short"
         fee = notional * self.p.fee_taker
-        qty = (notional - fee) / fill
+        qty = notional / fill
         self.fee_total += fee
         sign = -1 if is_short else 1
         risk_dist = abs(fill - plan["sl"])
@@ -224,11 +235,11 @@ class _Sim:
             self.cash += notional - fee        # 做空收到资金
             unit_cost = fill * (1 - self.p.fee_taker)   # 净收入/BTC
         else:
-            self.cash -= notional              # 做多付出资金
+            self.cash -= notional + fee        # 本金和开仓费分别扣除
             unit_cost = fill * (1 + self.p.fee_taker)   # 含费成本/BTC
         self.pos = _Pos(
             round_id=self._round_seq, qty=qty, entry=fill,
-            unit_cost=unit_cost,
+            unit_cost=unit_cost, fees_paid=fee,
             sl=plan["sl"], risk_dist=risk_dist, side=side,
             tp1=fill + sign * self.p.tp1_r * risk_dist,
             tp2=fill + sign * self.p.tp2_r * risk_dist,
@@ -270,7 +281,14 @@ def run_rules_backtest(bars: list[dict], bars_4h: list[dict], bars_1h: list[dict
     返回 {metrics, journal, equity, params}。
     """
     p = params or BTParams()
-    _orig_params = _apply_params(p)   # P2-3：记录原值，出口恢复
+    original = _apply_params(p)
+    try:
+        return _run_rules_backtest(bars, bars_4h, bars_1h, p, period, start_ms, end_ms)
+    finally:
+        _restore_params(original)
+
+
+def _run_rules_backtest(bars, bars_4h, bars_1h, p, period, start_ms, end_ms):
     pm = PERIOD_MS[period]
 
     # ---- HTF 趋势预计算：trend 只依赖已收盘 HTF bar（收盘时刻 = open_time + period_ms） ----
@@ -302,6 +320,7 @@ def run_rules_backtest(bars: list[dict], bars_4h: list[dict], bars_1h: list[dict
     equity_curve: list[dict] = []
     peak_eq = p.initial_equity
     pending_exit: str | None = None
+    pending_entry: dict | None = None
     trailing_apply: float | None = None
     bars_since_open = 0
     last_dev_i = -1                  # 最后一个开发窗口 bar 的索引（尾仓强平用）
@@ -320,6 +339,16 @@ def run_rules_backtest(bars: list[dict], bars_4h: list[dict], bars_1h: list[dict
                 break                  # 开发窗口结束：停止迭代（Holdout 守卫）
             continue                       # warmup 区间：不做交易、不记净值
         last_dev_i = i
+
+        if pending_entry is not None and pos is None:
+            pending = pending_entry
+            fill = o * (1 - p.slippage if pending["side"] == "short" else 1 + p.slippage)
+            sim.open_pos(fill=fill, ts=ts, i=i, **pending)
+            pending_entry = None
+            pos = sim.pos
+            bars_since_open = 0
+            trailing_apply = None
+            sim.daily_opens += 1
 
         # ============ 1. 开盘：执行上一根收盘判定的 signal/time exit ============
         if pos and pending_exit:
@@ -357,7 +386,10 @@ def run_rules_backtest(bars: list[dict], bars_4h: list[dict], bars_1h: list[dict
                 tp1_px = pos.tp1 * (1 + p.slippage) if is_short else pos.tp1 * (1 - p.slippage)
                 sim.close_part(pos.meta["qty0"] * p.tp1_pct, tp1_px, "TP1 1R 平25%", ts)
                 pos.tp1_done = True
-                pos.sl = pos.entry                     # 推保本（多空一致）
+                if not p.net_breakeven:
+                    pos.sl = pos.entry
+                # Net breakeven is calculated after all fills known at this bar;
+                # it becomes effective on the next bar, never retroactively.
             elif not pos.tp2_done and ((l <= pos.tp2) if is_short else (h >= pos.tp2)):
                 tp2_px = pos.tp2 * (1 + p.slippage) if is_short else pos.tp2 * (1 - p.slippage)
                 sim.close_part(pos.meta["qty0"] * p.tp2_pct, tp2_px, "TP2 2R 平35%", ts)
@@ -367,11 +399,21 @@ def run_rules_backtest(bars: list[dict], bars_4h: list[dict], bars_1h: list[dict
                 sim.close_full(tp3_px, "TP3 3R 清仓", ts)
                 pos = None
 
+        if pos and pos.tp1_done and p.net_breakeven:
+            trigger = net_breakeven_trigger(
+                side=pos.side, entry=pos.entry, remaining_base=pos.qty,
+                realized_gross=pos.realized_gross, paid_fees=pos.fees_paid,
+                exit_fee_rate=p.fee_taker, slippage=p.slippage)
+            if trigger is not None and ((pos.side == "short" and trigger > c) or
+                                        (pos.side == "long" and trigger < c)):
+                pos.sl = min(pos.sl, trigger) if pos.side == "short" else max(pos.sl, trigger)
+
         # ============ 3. 收盘级：signal exit / time exit（下一根开盘执行） ============
         if pos and pending_exit is None:
             bars_since_open += 1
-            hist = _macd_hist_lite([b["c"] for b in bars[i - 59: i + 1]])
-            ema21 = pos.meta["ema21"]
+            exit_factors = compute_factors(bars[i - WARMUP + 1:i + 1])
+            hist = float(exit_factors.get("macd_hist", 0))
+            ema21 = float(exit_factors.get("ema_slow", 0))
             is_short = pos.side == "short"
             if is_short:
                 above_n = all(bars[i - k]["c"] > ema21 * 1.001 for k in range(p.signal_exit_bars))
@@ -399,7 +441,8 @@ def run_rules_backtest(bars: list[dict], bars_4h: list[dict], bars_1h: list[dict
                 trailing_apply = trail if trail > pos.sl else None
 
         # ============ 5. 收盘级：开仓决策（无持仓、无 pending exit） ============
-        if sim.pos is None and pending_exit is None and i < n - 1:
+        if (sim.pos is None and pending_exit is None and i < n - 1
+                and (end_ms is None or bars[i + 1]["ts"] < end_ms)):
             close_ms = ts + pm
             htf4h = _htf_at(htf4, close_ms)
             htf1h = _htf_at(htf1, close_ms)
@@ -427,17 +470,13 @@ def run_rules_backtest(bars: list[dict], bars_4h: list[dict], bars_1h: list[dict
                            "drawdown_pct": dd, "loss_streak": sim.loss_streak}
                     sides = ("long", "short") if p.allow_short else ("long",)
                     for side in sides:
-                        setup = se.detect_setup(candles, factors, side)
-                        if p.require_setup and setup.get("setup") == "none":
-                            continue          # 实验 A：无形态不开仓
-                        if p.setup_filter and setup.get("setup") != p.setup_filter:
-                            continue          # 只允许指定 setup
-                        score, _bd = se.score_side(factors, side, setup,
-                                                   htf_4h=htf4h, htf_1h=htf1h)
-                        plan = se.plan_trade(candles, factors, side)
-                        ok, _checks = se.check_gate(candles, factors, side, score, plan, ctx)
-                        if ok and (best is None or score > best[1]):
-                            best = (side, score, plan, setup, factors)
+                        ev = se.evaluate_entry(
+                            candles, factors, side, ctx, require_setup=p.require_setup,
+                            setup_filter=p.setup_filter, strategy_mode=p.strategy_mode,
+                            enable_trend_continuation=p.enable_trend_continuation,
+                            min_trend_adx=p.min_trend_adx, tc_momentum_min=p.tc_momentum_min)
+                        if ev["ok"] and (best is None or ev["score"] > best[1]):
+                            best = (side, ev["score"], ev["plan"], ev["setup"], factors)
 
             if best:                                   # 多空均可执行
                 _side, score, plan, setup, factors = best
@@ -455,12 +494,9 @@ def run_rules_backtest(bars: list[dict], bars_4h: list[dict], bars_1h: list[dict
                         fee_taker=p.fee_taker)
                     notional *= mult
                 if best and notional >= 1.0:
-                    is_short = _side == "short"
-                    fill = bars[i + 1]["o"] * (1 - p.slippage if is_short else 1 + p.slippage)
-                    sim.open_pos(notional, fill, plan, score, setup, factors,
-                                 htf4h, htf1h, ts, i, side=_side)
-                    bars_since_open = 0
-                    sim.daily_opens += 1
+                    pending_entry = dict(notional=notional, plan=plan, score=score,
+                                         setup=setup, factors=factors, htf4h=htf4h,
+                                         htf1h=htf1h, side=_side)
 
         # ============ 6. equity ============
         if sim.pos:
@@ -479,14 +515,15 @@ def run_rules_backtest(bars: list[dict], bars_4h: list[dict], bars_1h: list[dict
         if end_ms is not None and last_dev_i >= 0:
             tail = bars[last_dev_i]
             tail_px = tail["c"] * (1 + p.slippage if _is_short else 1 - p.slippage)
-            sim.close_full(tail_px, "开发窗口结束强平", tail["ts"])
+            sim._i = last_dev_i + 1
+            sim.close_full(tail_px, "开发窗口结束强平", tail["ts"] + pm)
             equity_curve.append({"ts": tail["ts"], "equity": round(sim.cash, 2)})
         else:
             tail_px = bars[-1]["c"] * (1 + p.slippage if _is_short else 1 - p.slippage)
-            sim.close_full(tail_px, "回测结束强平", bars[-1]["ts"])
+            sim._i = len(bars)
+            sim.close_full(tail_px, "回测结束强平", bars[-1]["ts"] + pm)
             equity_curve.append({"ts": bars[-1]["ts"] + pm, "equity": round(sim.cash, 2)})
 
-    _restore_params(_orig_params)   # P2-3：回测结束恢复模块常量（防进程内污染实盘）
     return {
         "metrics": _metrics(sim, equity_curve, p, period),
         "journal": sim.journal,
@@ -524,7 +561,7 @@ def _metrics(sim: _Sim, equity_curve: list[dict], p: BTParams, period: str) -> d
 
     closed = []
     for recs in rounds.values():
-        pnl = sum(r["pnl"] for r in recs)
+        pnl = round_trip_pnl(sum(r["pnl"] for r in recs))
         closed.append({
             "ts": recs[-1]["timestamp"], "pnl": pnl,
             "exit": recs[-1]["exitReason"], "regime": recs[-1]["regime"],
@@ -535,7 +572,7 @@ def _metrics(sim: _Sim, equity_curve: list[dict], p: BTParams, period: str) -> d
     closed.sort(key=lambda x: x["ts"])
 
     wins = [r for r in closed if r["pnl"] > 0]
-    losses = [r for r in closed if r["pnl"] <= 0]
+    losses = [r for r in closed if r["pnl"] < 0]
     gross_win = sum(r["pnl"] for r in wins)
     gross_loss = abs(sum(r["pnl"] for r in losses))
     net_pnl = gross_win - gross_loss
@@ -572,6 +609,7 @@ def _metrics(sim: _Sim, equity_curve: list[dict], p: BTParams, period: str) -> d
         "sharpe": round(sharpe, 2),
         "sortino": round(sortino, 2),
         "round_trips": len(closed),
+        "breakeven_rounds": len(closed) - len(wins) - len(losses),
         "win_rate": round(len(wins) / len(closed) * 100, 1) if closed else 0,
         "profit_factor": round(gross_win / gross_loss, 2) if gross_loss > 0 else None,
         "expectancy": round(expectancy, 4),
@@ -584,6 +622,12 @@ def _metrics(sim: _Sim, equity_curve: list[dict], p: BTParams, period: str) -> d
         "fee_total": round(sim.fee_total, 2),
         "slippage_total": round(sim.slip_total, 2),
         "net_pnl": round(net_pnl, 2),
+        "cost_model": {
+            "fee_taker": p.fee_taker, "slippage": p.slippage,
+            "borrow": {"mode": "not_modelled", "annual_rate": None, "included_in_pnl": False},
+            "funding": {"mode": "not_modelled", "rate": None, "included_in_pnl": False},
+            "accounting_complete": False,
+        },
         "final_equity": round(eq[-1], 2),
         "avg_hold_bars": round(sum(r["hold_bars"] for r in closed if r["hold_bars"])
                                / max(1, len([r for r in closed if r["hold_bars"]])), 1),

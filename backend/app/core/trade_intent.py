@@ -10,7 +10,7 @@ from __future__ import annotations
 REQUIRED_INTENT_FIELDS = ("inst_id", "side", "sz_base")
 OPTIONAL_INTENT_FIELDS = (
     "ord_type", "px", "reduce_only", "leverage", "td_mode", "venue",
-    "source", "instance_id", "sl_trigger_px", "sl", "tp",
+    "source", "instance_id", "sl_trigger_px", "sl", "tp", "margin_ccy", "pos_side",
 )
 
 

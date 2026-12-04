@@ -9,7 +9,8 @@
 
 - 配置字段：`strategy_mode`
   - `official`（**默认**）：pullback 被准入层拦截（与生产完全一致）；
-  - `research_pullback`：仅允许 **pullback** 进入后续完整决策链（Score→11 Guards→Risk→Size→Execution）。
+  - `research_pullback` 额外允许 **pullback** 进入后续评分、守卫和风控流程。
+  - `research_pullback_htf` 在同一组候选上增加中周期反向过滤，仅供模拟盘研究。用法与对照结果见第 9 节。
 - 运行时切换（服务器/本地皆可，BCL/A 受 auth+confirm 保护）：
 
 ```bash
@@ -22,7 +23,7 @@ curl -X POST https://bitvault.iyouzi.cc/api/brain/config \
 curl -X POST .../api/brain/config -d '{"strategy_mode":"official","confirm":true}'
 ```
 
-- venue（paper/okx）独立配置（`autopilot_config_{venue}`），实验在 paper 或 okx 均可运行；
+- venue（paper/okx）独立配置（`autopilot_config_{venue}`）。原有 `research_pullback` 可在两个通道使用。
 - 状态查看：`GET /api/brain/status` → `strategy_mode`；
 - 开关为**运行时切换**：改的是配置持久化值，下一次决策立即生效；不重启服务。
 
@@ -39,7 +40,7 @@ curl -X POST .../api/brain/config -d '{"strategy_mode":"official","confirm":true
 | SL/TP | 结构止损 0.4~2.5%；TP1=1R25%→TP2=2R35%→trail 2.5ATR→TP3=3R；时间止损 120bar |
 | 杠杆 | normal=2x / sprint=min(10, cap)（cap=13 上限） |
 | 风控 | check_pretrade（支持集/熔断/杠杆上限/频率/单笔/占比）+ 自动熔断（venue 分账）+ kill_switch |
-| SHORT 额外 | leverage>1 且形态=breakout_retest（实验同样适用，不因 research 放开） |
+| SHORT 额外 | 自动驾驶要求 leverage > 1。候选形态由当前策略模式决定。 |
 
 ## 3. 实验策略定义（research_pullback）
 
@@ -88,3 +89,28 @@ python backend/scripts/stats_strategy_mode.py            # 服务器库
 
 - research 模式运行在 paper 或 okx 均**不绕过**：venue 隔离、Bearer/confirm 鉴权、risk.check_pretrade、set_leverage、private_ws 健康门、自动熔断；
 - Journal/日志记录 strategy_mode，统计可区分 official vs research（字段为每笔/每次决策的 payload/列）。
+
+## 9. 中周期反向过滤实验（2026-12-04）
+
+`research_pullback_htf` 复用 `research_pullback` 的形态准入、评分、仓位和退出。在趋势行情中，中周期明确下跌时跳过做多，明确上涨时跳过做空。5 分钟策略使用已收盘的 1 小时 K 线判定中周期。横盘或缺少中周期方向时，继续执行原有守卫。决策明细中的 `mid_htf_conflict` 记录判定结果。
+
+在模拟盘的 `POST /api/brain/config` 请求体中指定 `{"strategy_mode":"research_pullback_htf","confirm":true}` 可选用实验组，指定 `research_pullback` 可选用对照组。配置接口单独保存当前通道的选择，状态接口返回生效模式。
+
+### 复现历史对照
+
+从项目根目录运行以下命令。脚本使用 OKX 已收盘行情，检查每根 K 线时间连续、价格有效，并把两个模式的逐笔结果和六个行情文件的 SHA-256 写入 `backend/data/paper_review_20261204/report.json`。
+
+```bash
+python backend/scripts/validate_entry_rules.py --study paper-htf
+```
+
+两组均使用工作区回测引擎，每个标的、每段各从 10,000 USDT 空仓开始，单笔名义金额上限 200 USDT。手续费为单边 0.10%，滑点为单边 0.02%。决策只使用当时已收盘的行情，下一根开盘成交，同根同时触及止盈和止损时先计止损。模型未计借币利息、资金费或逐笔盘口冲击。
+
+| 标的 | 窗口（北京时间） | 对照组净盈亏 / 回合数 | 过滤组净盈亏 / 回合数 | 对照组 / 过滤组最大回撤 |
+| --- | --- | ---: | ---: | ---: |
+| ETH-USDT | 9 月 1 日 08:00 至 11 月 1 日 08:00 | +0.54 / 11 | −1.11 / 9 | 0.07% / 0.06% |
+| ETH-USDT | 11 月 1 日 08:00 至 12 月 4 日 21:20 | −5.62 / 5 | −5.29 / 4 | 0.06% / 0.05% |
+| BTC-USDT | 9 月 1 日 08:00 至 11 月 1 日 08:00 | −1.25 / 5 | −1.25 / 5 | 0.02% / 0.02% |
+| BTC-USDT | 11 月 1 日 08:00 至 12 月 4 日 21:20 | −2.81 / 10 | +0.36 / 8 | 0.07% / 0.04% |
+
+表中盈亏单位为 USDT。ETH 后段两组的盈利回合均为零，过滤组在前段还错过了盈利交易。后段包含提出假设时已看过的线上交易，两段均为历史复盘。当前结果支持把规则作为可选的模拟盘实验，尚不足以替换默认策略。

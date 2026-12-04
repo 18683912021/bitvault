@@ -8,8 +8,10 @@ import {
 import { useAppStore } from '../store/useAppStore';
 import { getBrainStatus, updateBrainConfig } from '../api/endpoints';
 import { fmtPx, fmtTime } from '../utils/format';
+import { tradingProductLabel } from '../utils/tradingProduct';
 import { metaFromId } from './InstrumentSelect';
 import type { BrainStatus } from '../api/types';
+import PaperCostNotice from './PaperCostNotice';
 
 // 键与后端 factor_engine.classify_regime 的七态对齐（trend_up/trend_down/low_vol/high_vol/extreme/range/unknown）
 const REGIME_TXT: Record<string, { label: string; color: string }> = {
@@ -54,9 +56,7 @@ export default function AutopilotCard() {
     const newLev = newMode === 'sprint' ? sprintLev : normalLev;
     Modal.confirm({
       title: newMode === 'sprint' ? '切换到冲刺模式？' : '切换到稳健模式？',
-      content: newMode === 'sprint'
-        ? `冲刺模式使用 ${newLev}x 杠杆（上限 ${leverCap}x），放大收益也放大风险。策略信号和止损不变，仓位放大 ${newLev} 倍。`
-        : `稳健模式使用 ${newLev}x 杠杆。策略信号不变，仓位放大 ${newLev} 倍。`,
+      content: `将使用${tradingProductLabel(st?.inst_id || 'BTC-USDT', newLev)} ${newLev}x（风控上限 ${leverCap}x）。杠杆调整保证金需求，下单金额由风险预算和单笔上限决定。`,
       okText: '确认',
       cancelText: '取消',
       onOk: async () => {
@@ -135,7 +135,7 @@ export default function AutopilotCard() {
             color={isSprint ? 'red' : 'blue'}
             style={{ margin: 0, fontWeight: 700, fontSize: 12 }}
           >
-            {leverage}x
+            {tradingProductLabel(st?.inst_id || 'BTC-USDT', leverage)} {leverage}x
           </Tag>
         </Space>
 
@@ -172,6 +172,7 @@ export default function AutopilotCard() {
       </div>
 
       {/* 持仓详情（有仓位时展开） */}
+      {venue === 'paper' && st?.cost_model && <PaperCostNotice model={st.cost_model} />}
       {pos && (
         <div
           style={{

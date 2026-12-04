@@ -195,10 +195,18 @@ class OkxClient:
     async def get_positions(self, inst_id: str | None = None) -> list[dict]:
         return await self.request("GET", "/api/v5/account/positions", {"instId": inst_id} if inst_id else None)
 
-    async def set_leverage(self, inst_id: str, lever: str, mgn_mode: str) -> list[dict]:
+    async def set_leverage(self, inst_id: str | None, lever: str, mgn_mode: str,
+                           *, ccy: str | None = None, pos_side: str | None = None) -> list[dict]:
+        body = {"lever": lever, "mgnMode": mgn_mode}
+        if ccy:
+            body["ccy"] = ccy
+        elif inst_id:
+            body["instId"] = inst_id
+        if pos_side in ("long", "short"):
+            body["posSide"] = pos_side
         return await self.request(
             "POST", "/api/v5/account/set-leverage",
-            {"instId": inst_id, "lever": lever, "mgnMode": mgn_mode},
+            body=body,
         )
 
     async def place_order(self, order: dict) -> list[dict]:

@@ -64,13 +64,13 @@ CREATE TABLE IF NOT EXISTS orders (
     avg_px REAL, state TEXT DEFAULT 'pending_submit',
     fee REAL DEFAULT 0, source TEXT DEFAULT 'manual',
     sl_trigger_px REAL, error_code TEXT, error_msg TEXT,
-    leverage INTEGER DEFAULT 1,
+    leverage INTEGER DEFAULT 1, ct_val REAL, margin_ccy TEXT DEFAULT '',
     created_at INTEGER, updated_at INTEGER
 );
 CREATE TABLE IF NOT EXISTS trades (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ord_id TEXT, cl_ord_id TEXT, inst_id TEXT, side TEXT,
-    px REAL, sz REAL, fee REAL, instance_id INTEGER,
+    px REAL, sz REAL, fee REAL, fee_ccy TEXT, instance_id INTEGER,
     ts INTEGER
 );
 CREATE TABLE IF NOT EXISTS account_snapshots (
@@ -147,6 +147,14 @@ def _migrate() -> None:
     if "reduce_only" not in cols:
         # P0-5：纸面/实盘订单的减仓标志必须持久化，防止 reduce-only 单被误当反向开仓
         _conn.execute("ALTER TABLE orders ADD COLUMN reduce_only INTEGER NOT NULL DEFAULT 0")
+    if "ct_val" not in cols:
+        # 成交数量为交易所单位；保留成交时合约面值，历史 SWAP 缺失保持 NULL。
+        _conn.execute("ALTER TABLE orders ADD COLUMN ct_val REAL")
+    if "margin_ccy" not in cols:
+        _conn.execute("ALTER TABLE orders ADD COLUMN margin_ccy TEXT DEFAULT ''")
+    tcols = {r[1] for r in _conn.execute("PRAGMA table_info(trades)").fetchall()}
+    if "fee_ccy" not in tcols:
+        _conn.execute("ALTER TABLE trades ADD COLUMN fee_ccy TEXT")
     jcols = {r[1] for r in _conn.execute("PRAGMA table_info(trade_journal)").fetchall()} if _conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='trade_journal'").fetchone() else set()
     if jcols and "strategy_mode" not in jcols:

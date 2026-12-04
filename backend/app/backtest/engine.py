@@ -1,6 +1,6 @@
 """回测引擎：与实盘同一套策略接口（BaseStrategy），信号 N 收盘产生、N+1 开盘价 ± 滑点成交。
 
-成本模型：手续费(taker)、滑点、（合约策略的）资金费率暂按周期近似、止损触发模拟。
+成本模型：手续费(taker)、滑点和止损触发模拟；借币利息与合约资金费未建模。
 """
 from __future__ import annotations
 
@@ -348,7 +348,7 @@ def run_backtest(job: dict, progress_cb=None) -> dict:
         "bh": broker.bh_curve,
         "trades": broker.trades[-500:],
         "caveats": [
-            "资金费率未模拟：SWAP 标的回测收益会被高估（现货标的不适用）",
+            "借币利息与永续资金费未模拟；收益不是包含全部持仓成本的净收益",
             "滑点为固定比例近似，未模拟盘口深度与极端行情恶化",
             "SPOT 网格回测允许负仓位，与实盘 '无余额拒单' 行为不一致，总收益可能失真",
         ],

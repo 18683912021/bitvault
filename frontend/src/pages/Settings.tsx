@@ -9,6 +9,7 @@ import { getStatus, getPaperAccount, resetPaperAccount,
   type ApiKeyRow, type ApiKeyIn } from '../api/endpoints';
 import { fmtTime } from '../utils/format';
 import type { PaperAccount } from '../api/types';
+import AccessTokenSetting from '../components/AccessTokenSetting';
 
 export default function Settings() {
   const setEnv = useAppStore((s) => s.setEnv);
@@ -111,6 +112,7 @@ export default function Settings() {
 
   return (
     <div>
+      <AccessTokenSetting />
       {/* OKX API Key 管理（自行填写，无预置） */}
       <Card size="small" title={<><KeyOutlined /> OKX API Key 管理</>} style={{ marginBottom: 16 }}
         extra={<Button size="small" icon={<ReloadOutlined />} onClick={loadKeys}>刷新</Button>}>

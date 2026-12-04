@@ -8,9 +8,11 @@ import sys
 import time
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from app import config, db
+from app.brain.signal_engine import strategy_modes_for
 from app.core import security
 from app.exchange.okx_client import OkxApiError
 from app.risk.risk_engine import RiskBlocked
@@ -99,6 +101,19 @@ async def status(request: Request):
 
 
 # ================= 系统级标的（驾驶标的） =================
+def _autopilot_in_flight(s) -> bool:
+    """Account/instrument identity must remain fixed until execution has settled."""
+    brain = s.brain
+    if brain and (getattr(brain, "_opening", False) or
+                  getattr(brain, "_deciding", False) or
+                  getattr(brain, "_managing", False) or
+                  any(lock.locked() for lock in getattr(brain, "_close_locks", {}).values())):
+        return True
+    return bool(db.query_one(
+        "SELECT cl_ord_id FROM orders WHERE venue=? AND source LIKE 'autopilot:%' "
+        "AND state IN ('pending_submit','live','partially_filled','unknown') LIMIT 1", (s.venue,)))
+
+
 @router.get("/instrument")
 async def get_instrument(request: Request):
     s = svc(request)
@@ -114,6 +129,10 @@ async def set_instrument_route(request: Request, body: dict):
     if not want or not s.data.is_supported(want):
         raise HTTPException(400, f"标的 {want} 不在已同步的 OKX 支持集内（暂不支持）")
     prev = s.inst_id
+    if want != prev and _autopilot_in_flight(s):
+        return JSONResponse(status_code=409, content={
+            "ok": False, "inst_id": prev, "in_flight": True,
+            "detail": "当前账户仍有执行中或待确认的自动驾驶订单，完成对账后才能切换标的。"})
     actual = s.set_instrument(want)
     if not actual:
         raise HTTPException(400, f"标的 {want} 切换失败")
@@ -137,6 +156,15 @@ async def set_venue(request: Request, body: dict):
     want = (body or {}).get("venue", "paper")
     s = svc(request)
     force = bool((body or {}).get("force", False))
+    if want not in ("paper", "okx"):
+        raise HTTPException(400, "venue 仅支持 paper/okx")
+    if want == s.venue:
+        return {"ok": True, "venue": s.venue, "requested": want, "fallback": False}
+    brain = s.brain
+    if _autopilot_in_flight(s):
+        return JSONResponse(status_code=409, content={
+            "ok": False, "venue": s.venue, "in_flight": True,
+            "detail": "当前账户仍有执行中或待确认的自动驾驶订单，完成对账后才能切换；force不能绕过。"})
     if want == "paper" and s.venue == "okx" and s.has_real_positions() and not force:
         return JSONResponse(
             status_code=409,
@@ -144,10 +172,12 @@ async def set_venue(request: Request, body: dict):
                      "detail": "OKX 实盘仍有未平仓位，切换到模拟盘将导致持仓脱管（本地止损失效）。"
                                "如需强制切换，请传 force=true。",
                      "has_positions": True})
+    if brain:
+        brain._save_trade_state()
     actual = s.set_venue(want, force=force)
     # 切换后：autopilot 读取新 venue 的独立配置，清旧仓位追踪
-    if s.brain:
-        s.brain.on_venue_switch()
+    if brain:
+        brain.on_venue_switch()
     return {"ok": True, "venue": actual, "requested": want,
             "fallback": want == "okx" and actual == "paper"}
 
@@ -340,13 +370,22 @@ async def paper_account(request: Request):
     return s.paper.summary()
 
 
+@router.get("/paper/forward-validation")
+async def paper_forward_validation():
+    from app.paper.forward_validation import forward_pnl
+    return forward_pnl()
+
+
 @router.get("/roundtrips")
 async def roundtrips(request: Request, venue: str = "paper", inst_id: str | None = None,
                      limit: int = 50):
-    """交易闭环列表（FIFO 开平配对）：开/平仓价、资费、净收入。模拟盘与实盘通用。"""
+    """完整开仓订单→清仓列表；旧 FIFO 分段独立放在 segments，不计作额外胜负。"""
     if venue not in ("paper", "okx"):
         raise HTTPException(400, "venue 仅支持 paper/okx")
-    return compute_round_trips(venue=venue, inst_id=inst_id, limit=min(limit, 200))
+    result = compute_round_trips(venue=venue, inst_id=inst_id, limit=max(0, min(limit, 200)))
+    return {**result, "segments": result["closed"], "segments_total": result["total"],
+            "closed": result["rounds"], "total": result["rounds_total"],
+            "statistics_unit": "opening_order_round"}
 
 
 @router.post("/paper/reset")
@@ -370,12 +409,19 @@ async def brain_status(request: Request):
     return s.brain.status()
 
 
+def _validate_strategy_mode(mode: str | None, venue: str) -> None:
+    allowed = strategy_modes_for(venue)
+    if mode is not None and mode not in allowed:
+        raise HTTPException(400, f"{venue} 的 strategy_mode 支持 {' / '.join(allowed)}")
+
+
 @router.post("/brain/autopilot/start")
 async def autopilot_start(request: Request, body: dict | None = None):
     s = svc(request)
     if not s.brain:
         raise HTTPException(400, "决策大脑未就绪")
     overrides = body or {}
+    _validate_strategy_mode(overrides.get("strategy_mode", s.brain.config().get("strategy_mode")), s.venue)
     cfg = s.brain.enable(overrides=overrides if overrides else None)
     await s.brain.start()
     return {"ok": True, "config": cfg}
@@ -407,9 +453,7 @@ async def brain_update_config(request: Request, body: dict):
         if k in body:
             new_cfg[k] = body[k]
     # 校验必须在 allowed 赋值之后（否则校验的是旧值，非法值仍会被写入）
-    sm = new_cfg.get("strategy_mode")
-    if sm not in (None, "official", "research_pullback"):
-        raise HTTPException(400, "strategy_mode 仅支持 official / research_pullback")
+    _validate_strategy_mode(new_cfg.get("strategy_mode"), s.venue)
     # 决策周期白名单（防呆：非法值会使 bar 事件与周期永不匹配 → 决策静默冻结）
     valid_periods = {"1m", "3m", "5m", "15m", "30m", "1H", "2H", "4H", "6H", "12H", "1D", "1W"}
     if new_cfg.get("period") not in valid_periods:
@@ -720,13 +764,15 @@ async def risk_events(request: Request, limit: int = 100):
 
 @router.post("/risk/kill-switch")
 async def kill_switch(request: Request):
-    report = await svc(request).risk.kill_switch()
+    s = svc(request)
+    report = await s.risk.kill_switch(venue=s.venue)
     return {"ok": True, "report": report}
 
 
 @router.post("/risk/resume")
 async def risk_resume(request: Request):
-    await svc(request).risk.resume()
+    s = svc(request)
+    await s.risk.resume(venue=s.venue)
     return {"ok": True}
 
 

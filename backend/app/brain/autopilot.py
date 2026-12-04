@@ -10,7 +10,7 @@
 
 约束（红线不变）：
 - 每次开仓必过 risk.check_pretrade（红线 R4，paper/OMS 各自内置）
-- 实盘模式需已连接 Key；未连 Key 自动落回 paper（不报错、不阻断）
+- 实盘执行器未就绪时拒绝下单，避免混入模拟账本
 - 熔断中只允许平仓；同时只持 1 个仓位
 - 止损/分批止盈/trailing/signal-exit/time-exit 全部本地执行，确定性规则
 - 每次开仓决策写 signals 表（含交易质量字段，供 MFE/MAE 与亏损归因分析）
@@ -20,12 +20,15 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import time
 
 from app import config, db
+from app.account.account_service import margin_position_details
 from app.brain import signal_engine as se
 from app.brain.factor_engine import compute_factors, trend_of
 from app.core import event_bus
+from app.core.trade_costs import net_breakeven_trigger
 from app.risk.risk_engine import RiskBlocked
 from app.trading.roundtrips import compute_round_trips
 
@@ -38,19 +41,10 @@ _SETUP_CN = {"none": "无", "pullback": "回踩", "breakout_retest": "突破回�
 _HTF_CN = {"up": "多头", "down": "空头", "range": "震荡", "unknown": "未知", None: "未确认"}
 
 
-def _setup_gate(setup: str, require_setup: bool, setup_filter: str, strategy_mode: str) -> str | None:
-    """准入层（唯一实验点）：返回跳过原因（str）或 None（放行进入 Score/Guard 全链）。
-
-    - official：与生产完全一致（只放行 setup_filter；require_setup 拦截 none）。
-    - research_pullback：额外放行 pullback（仍须 require_setup 拦截 none、
-      仍受 setup_filter 约束——实验只多加一个准入形态，其余层层复用）。"""
-    if require_setup and setup == "none":
-        return "无形态(require_setup)"
-    if setup != setup_filter:
-        if strategy_mode == "research_pullback" and setup == "pullback":
-            return None
-        return f"非指定形态(需{setup_filter})"
-    return None
+def _setup_gate(setup: str, require_setup: bool, setup_filter: str, strategy_mode: str,
+                allow_trend_continuation: bool = False) -> str | None:
+    """Compatibility entry point; historical replay uses the same admission rule."""
+    return se.setup_gate(setup, require_setup, setup_filter, strategy_mode, allow_trend_continuation)
 
 
 def _d_or_none(eval_details: list, side: str) -> dict:
@@ -138,9 +132,9 @@ MIN_NOTIONAL_USDT = 1.0
 PX_DRIFT_LIMIT = 0.0015          # 决策价与下单价偏差 >0.15% 时重算计划
 
 # 分批止盈（R = |entry - sl|）
-TP1_R, TP1_PCT = 1.0, 0.25   # 1R 平 25%，止损推保本
-TP2_R, TP2_PCT = 2.0, 0.35   # 2R 平 35%，激活 ATR trailing
-TRAIL_ATR = 2.5              # trailing 距离 = 2.5×ATR（不低于保本价）
+TP1_R, TP1_PCT = se.TP1_R, se.TP1_PCT   # 1R 平 25%，止损推保本
+TP2_R, TP2_PCT = se.TP2_R, se.TP2_PCT   # 2R 平 35%，激活 ATR trailing
+TRAIL_ATR = se.TRAIL_ATR              # trailing 距离 = 2.5×ATR（不低于保本价）
 TIME_STOP_BARS = 120         # 时间止损：120 根 bar 未到 TP1 且浮亏 → 离场
 MAX_CLOSE_RETRIES = 3        # P0-4：平仓最大重试次数，超出则触发 exchange 重同步
 SL_SYNC_RETRY_SEC = 30       # 交易所侧止损同步失败后的重试间隔（限流，防每 tick 重复下单）
@@ -174,10 +168,66 @@ class Autopilot:
         self._dust_notes: dict[str, dict] = {}
         self._dust_notified: set[str] = set()
         self._close_fail_notify_ts: dict[str, int] = {}   # 平仓失败告警限流
+        self._throttle_venue: str | None = None
+        self._close_locks: dict[str, asyncio.Lock] = {}
+        self._opening = False
+        self._managing = 0
+        self._runtime_cache: dict[str, str] = {}
 
     def bind_svc(self, svc) -> None:
         """注入 Services 容器：autopilot 据此读取系统级 venue 与实盘 oms/account。"""
         self.svc = svc
+        self._restore_trade_state()
+
+    def _restore_trade_state(self) -> None:
+        """Restore venue-local protections; reconstruct counters from complete trades."""
+        saved = db.get_setting(f"autopilot_runtime_{self.venue}", {}) or {}
+        self._sleep_until = int(saved.get("sleep_until", 0))
+        self._last_close_ts = int(saved.get("last_close_ts", 0))
+        historical_peak = (db.get_setting("risk_state", {}) or {}).get(f"{self.venue}_peak_equity", 0)
+        self._paper_peak_equity = max(float(saved.get("peak_equity", 0)), float(historical_peak or 0))
+        self.positions = saved.get("positions") or {}
+        self._peak_venue = self.venue
+        self._throttle_venue = self.venue
+        self._refresh_trade_state()
+
+    def _save_trade_state(self) -> None:
+        value = {
+            "sleep_until": self._sleep_until, "peak_equity": self._paper_peak_equity,
+            "last_close_ts": self._last_close_ts, "loss_streak": self._loss_streak,
+            "positions": self.positions,
+        }
+        encoded = json.dumps(value, sort_keys=True)
+        if self._runtime_cache.get(self.venue) != encoded:
+            db.set_setting(f"autopilot_runtime_{self.venue}", value)
+            self._runtime_cache[self.venue] = encoded
+
+    def _refresh_trade_state(self) -> None:
+        now = time.time()
+        self._daily_key = time.strftime("%Y-%m-%d", time.gmtime(now))
+        day_start = int(now // 86400 * 86400 * 1000)
+        rt = compute_round_trips(venue=self.venue, limit=100000)
+        rounds = [r for r in rt.get("rounds", []) if str(r.get("source", "")).startswith("autopilot")]
+        self._daily_realized_pnl = sum(float(r["pnl"]) for r in rounds
+                                       if r.get("pnl") is not None and r["close_ts"] >= day_start)
+        self._last_close_ts = max(self._last_close_ts, max((r["close_ts"] for r in rounds), default=0))
+        self._loss_streak = 0
+        for r in reversed(rounds):
+            if r.get("pnl") is None:
+                # Missing contract/fee metadata must never be treated as a winning trade.
+                continue
+            if float(r["pnl"]) >= 0:
+                break
+            self._loss_streak += 1
+        row = db.query_one("SELECT COUNT(*) AS n FROM orders WHERE venue=? AND source='autopilot:open'"
+                           " AND filled_sz>0 AND created_at>=?", (self.venue, day_start))
+        self._daily_opens = int((row or {}).get("n", 0))
+        cfg = self.config()
+        n = int(cfg.get("loss_pause_n", 3))
+        if n > 0 and self._loss_streak >= n and self._last_close_ts:
+            self._sleep_until = max(self._sleep_until, self._last_close_ts +
+                                    int(float(cfg.get("loss_pause_min", 60)) * 60000))
+        self._save_trade_state()
 
     def _sync_delegated(self) -> None:
         """P0-2：将当前被托管持仓的标的同步到行情中心，维持 ticker/candle 订阅。
@@ -217,43 +267,85 @@ class Autopilot:
         但持仓管理/减仓不受影响（_manage_position 独立于本检查）。"""
         ws_ok = True
         pws = getattr(self.svc, "private_ws", None)
-        if pws is not None and pws.status not in ("connected", "connecting", ""):
+        if pws is not None:
             ws_ok = pws.status == "connected"
         return bool(self.svc and self.svc.has_key() and getattr(self.svc, "oms", None) and ws_ok)
 
     def _executor(self):
-        """返回当前模式下的下单引擎：okx 模式且 Key 就绪 → OMS（真实下单）；否则 PaperEngine。
-        接口对齐（place_intent 同签名），autopilot 无需感知差异。"""
-        if self.venue == "okx" and self._live_ready():
-            return self.svc.oms
+        """账户通道固定；私有行情断连仍可通过已连接的 OMS 减仓。"""
+        if self.venue == "okx":
+            if self.svc and self.svc.has_key() and getattr(self.svc, "oms", None):
+                return self.svc.oms
+            raise RiskBlocked("实盘执行器不可用，不能转入模拟盘下单")
         return self.paper
 
     def _account_summary(self) -> dict:
         """返回当前模式下的账户摘要（统一口径 {equity, usdt(可用), initial, positions}）。
         okx：totalEq 为权益，可用取现货 USDT 余额；paper：原样返回。"""
-        if self.venue == "okx" and self._live_ready():
+        if self.venue == "okx":
+            if not self.svc or not getattr(self.svc, "account", None):
+                raise RiskBlocked("实盘账户数据尚未就绪")
             acct = self.svc.account.summary or {}
+            if acct.get("stale") or getattr(self.svc.account, "positions_stale", False):
+                raise RiskBlocked("实盘账户快照已过期，不能确认持仓")
             equity = float(acct.get("totalEq") or 0)
             avail = 0.0
             for d in acct.get("details") or []:
                 if (d.get("ccy") or "").upper() == "USDT":
-                    avail += float(d.get("availBal") or d.get("cashBal") or 0)
-            if avail <= 0:
-                avail = equity
+                    available = d.get("availBal")
+                    if available in (None, ""):
+                        available = d.get("cashBal")
+                    avail += float(available or 0)
             # OKX 持仓（全部标的计入：权益与托管口径按整个账户，不因切换标的丢仓位）
             positions = []
             for p in (self.svc.account.positions or []):
                 inst_id = p.get("instId", "")
                 pos = float(p.get("pos") or 0)
-                if pos <= 0:
+                if pos == 0 and not float(p.get("liab") or 0):
                     continue
+                ins = self.data.instrument(inst_id) or {}
+                is_swap = ins.get("instType") == "SWAP"
+                margin = p.get("instType") == "MARGIN" or (not is_swap and p.get("mgnMode") in ("cross", "isolated"))
+                if margin:
+                    details = margin_position_details(p)
+                    size, side = details["sz_base"], details["side"]
+                else:
+                    size = abs(pos)
+                    side = "short" if p.get("posSide") == "short" or pos < 0 else "long"
+                    details = {"td_mode": p.get("mgnMode") or ("isolated" if is_swap else "cash"), "ccy": p.get("ccy")}
+                ct_val = float(ins.get("ctVal") or 0) if is_swap else 1.0
+                if ct_val <= 0:
+                    raise RiskBlocked(f"{inst_id} 缺少合约面值，无法确认风险敞口")
                 last = self.data.last_price(inst_id)
                 positions.append({
-                    "inst_id": inst_id, "sz": pos, "last": last,
-                    "entry_px": float(p.get("avgPx") or 0), "leverage": 1,
-                    "notional": round(pos * last, 2),
+                    "inst_id": inst_id, "sz": size, "last": last, "side": side,
+                    "entry_px": float(p.get("avgPx") or 0), "leverage": int(float(p.get("lever") or 1)),
+                    "notional": round(size * ct_val * last, 2), "ct_val": ct_val,
+                    "td_mode": details["td_mode"], "ccy": details.get("ccy"),
+                    "margin": float(p.get("margin") or 0), "liq_px": p.get("liqPx"),
                     "upl": float(p.get("upl") or 0),
                 })
+            # Cash inventory has no position endpoint. Only reconcile inventory already
+            # managed by this autopilot, never adopt unrelated wallet holdings.
+            cash_candidates = dict(self.positions)
+            for r in compute_round_trips(venue="okx", limit=100000).get("open_rounds", []):
+                if not str(r.get("source", "")).startswith("autopilot"):
+                    continue
+                o = db.query_one("SELECT td_mode,leverage FROM orders WHERE cl_ord_id=?", (r["open_cl_ord_id"],))
+                if o and o.get("td_mode") == "cash":
+                    cash_candidates.setdefault(r["inst_id"], {"inst_id": r["inst_id"], "side": "long",
+                        "sz": r["remaining_sz"], "entry_px": r["remaining_open_px"], "leverage": 1,
+                        "cl_ord_id": r["open_cl_ord_id"], "open_ts": r["open_ts"], "td_mode": "cash"})
+            for inst_id, tracked in cash_candidates.items():
+                if any(p["inst_id"] == inst_id for p in positions):
+                    continue
+                ins = self.data.instrument(inst_id) or {}
+                if ins.get("instType") != "SPOT" or tracked.get("td_mode") != "cash":
+                    continue
+                base = ins.get("baseCcy") or inst_id.split("-")[0]
+                held = sum(float(d.get("cashBal") or 0) for d in acct.get("details", []) if d.get("ccy") == base)
+                if held > 0:
+                    positions.append({**tracked, "sz": min(held, float(tracked["sz"])), "td_mode": "cash"})
             return {"equity": equity, "usdt": avail, "initial": equity, "positions": positions}
         return self.paper.summary()
 
@@ -266,14 +358,19 @@ class Autopilot:
         P0-5：低于最小下单量的残仓（任何下单都平不掉）**不收养**，走 dust 处理——
         否则会被无限收养成"正常持仓"，把 has_position 永久占住（ETH 残仓事故）。
         """
-        positions = acct.get("positions") or []
-        for p in positions:
-            inst_id = p.get("inst_id") or ""
-            sz = float(p.get("sz") or 0)
-            if sz <= 0 or inst_id in self.positions:
+        inst_ids = dict.fromkeys(p.get("inst_id") for p in (acct.get("positions") or []) if p.get("inst_id"))
+        for inst_id in inst_ids:
+            if inst_id in self.positions:
                 continue
             if not self.data.is_supported(inst_id):
                 continue
+            try:
+                p = self._select_venue_position(inst_id, acct)
+            except RiskBlocked:
+                continue
+            if p is None:
+                continue
+            sz = float(p.get("sz") or 0)
             _step, min_sz, unit = self.data.spec_step(inst_id)
             if min_sz > 0 and self._sz_venue_to_intent(inst_id, sz) < min_sz - 1e-12:
                 # 不可交易残仓：不收养（paper 会被 purge_dust 清掉，okx 只记录+告警）
@@ -284,7 +381,7 @@ class Autopilot:
             entry_px = float(p.get("entry_px") or 0) or self.data.last_price(inst_id)
             last_px = self.data.last_price(inst_id) or entry_px
             cfg = self.config()
-            lev = int(cfg.get("leverage", 1) or 1)
+            lev = int(p.get("leverage") or 1)
             candles = self._recent_candles(cfg.get("period", "1H"), inst_id)
             factors = compute_factors(candles) if len(candles) >= 60 else None
             sign = -1 if is_short else 1
@@ -301,7 +398,7 @@ class Autopilot:
                 sl_px = self.data.round_px(inst_id, entry_px - sign * risk_dist * 1.5)
             self.positions[inst_id] = {
                 "inst_id": inst_id,
-                "cl_ord_id": "discovered",
+                "cl_ord_id": p.get("cl_ord_id") or "discovered",
                 "side": "short" if is_short else "long",
                 "entry_px": entry_px,
                 "sl_px": sl_px,
@@ -316,8 +413,9 @@ class Autopilot:
                 "tp1_done": False, "tp2_done": False,
                 "atr_pct": float(factors.get("atr_pct", 0)) if factors else 1.0,
                 "risk_dist": risk_dist,
-                "open_ts": int(time.time() * 1000),
+                "open_ts": p.get("open_ts") or int(time.time() * 1000),
                 "leverage": lev,
+                "td_mode": p.get("td_mode"), "ccy": p.get("ccy"),
                 "margin": float(p.get("margin") or 0) or (sz * entry_px / lev if lev > 1 else sz * entry_px),
                 "liq_px": p.get("liq_px"),
                 "setup": "discovered",
@@ -341,7 +439,7 @@ class Autopilot:
                "daily_loss_limit_usdt": 100,
                "require_setup": True, "setup_filter": "breakout_retest",
                "mode": "normal", "leverage": 2,
-               "strategy_mode": "official"}   # official | research_pullback（实验仅放开 pullback 准入）
+               "strategy_mode": "official"}
         cfg.update(saved or {})
         return cfg
 
@@ -400,11 +498,7 @@ class Autopilot:
                     continue
                 if inst_id != self.inst_id or period != cfg.get("period", "5m"):
                     continue
-                self._deciding = True
-                try:
-                    await self._decide_and_act()
-                finally:
-                    self._deciding = False
+                await self._decide_and_act()
             except asyncio.CancelledError:
                 return
             except Exception as e:
@@ -429,7 +523,17 @@ class Autopilot:
 
     # ================= 决策链 V3（纯规则） =================
     async def _decide_and_act(self) -> None:
+        if self._deciding:
+            return
+        self._deciding = True
+        try:
+            await self._decide_and_act_locked()
+        finally:
+            self._deciding = False
+
+    async def _decide_and_act_locked(self) -> None:
         cfg = self.config()
+        self._refresh_trade_state()
         candles = self._recent_candles(cfg.get("period", "5m"))
         if len(candles) < 60:
             self._log_wait("data_insufficient", f"K 线不足 60 根（{len(candles)}）")
@@ -449,7 +553,7 @@ class Autopilot:
         # P0-4：权益事件接入风控（Paper 也走与 OKX 相同的自动风控入口）
         if self.risk:
             try:
-                self.risk.on_equity(equity, avail=float(acct.get("usdt", 0)) or None, venue=self.venue)
+                self.risk.on_equity(equity, avail=float(acct.get("usdt", 0)), venue=self.venue)
             except Exception as e:
                 log.debug("risk.on_equity 异常: %s", e)
         # venue 切换（paper↔okx）时权益口径跳变，重置峰值避免误触回撤降档
@@ -461,6 +565,7 @@ class Autopilot:
         dd_pct = ((self._paper_peak_equity - equity) / self._paper_peak_equity * 100
                   if self._paper_peak_equity > 0 else 0.0)
         self._dd_pct = dd_pct
+        self._save_trade_state()
 
         # 实盘模式未就绪（未连 Key/OMS 未建）：明确观望，绝不偷偷落回 paper 误下真单
         if self.venue == "okx" and not self._live_ready():
@@ -486,6 +591,9 @@ class Autopilot:
         if self.position:
             self._log_wait("has_position", f"当前 {self.inst_id} 已有持仓（{self.position.get('side')}），只管理不开新仓")
             return
+        if any(p.get("inst_id") == self.inst_id and float(p.get("sz") or 0) > 0 for p in acct.get("positions", [])):
+            self._log_wait("position_conflict", "账户仍有未能安全收养的仓位，完成核对前禁止叠加新仓")
+            return
 
         # 开仓节流
         block = self._open_block_reason(int(time.time() * 1000))
@@ -494,27 +602,38 @@ class Autopilot:
             self._log_wait("throttle", block)
             return
 
+        strategy_mode = str(cfg.get("strategy_mode") or "official")
+        if strategy_mode not in se.strategy_modes_for(self.venue):
+            self._log_wait("strategy_mode", f"{self.venue} 不支持策略模式 {strategy_mode}")
+            return
+
         # ---- 两个方向都跑完整决策链，取分高且过守卫的方向 ----
         htf4h, htf1h = self._htf_context(cfg.get("period", "5m"))
-        ctx = {"htf_4h": htf4h, "htf_1h": htf1h, "halted": bool(self.risk.state.get("halted")) if self.risk else False,
+        ctx = {"htf_4h": htf4h, "htf_1h": htf1h, "halted": self.risk.is_halted(self.venue) if self.risk else False,
                "drawdown_pct": dd_pct, "loss_streak": self._loss_streak,
                "leverage": int(cfg.get("leverage", 1) or 1)}
         best = None
         require_setup = cfg.get("require_setup", False)
         setup_filter = cfg.get("setup_filter", "")
+        tc_enabled = bool(cfg.get("enable_trend_continuation", True))
         eval_details = []
         for side in ("long", "short"):
-            setup = se.detect_setup(candles, factors, side)
-            skip = _setup_gate(setup.get("setup", "none"), require_setup, setup_filter,
-                               str(cfg.get("strategy_mode") or "official"))
+            ev = se.evaluate_entry(candles, factors, side, ctx,
+                require_setup=require_setup, setup_filter=setup_filter,
+                strategy_mode=strategy_mode,
+                enable_trend_continuation=tc_enabled,
+                round_px=lambda v: self.data.round_px(self.inst_id, v),
+                min_trend_adx=float(cfg.get("min_trend_adx", 0)),
+                tc_momentum_min=float(cfg.get("tc_momentum_min", 0)))
+            setup, skip = ev["setup"], ev["skip"]
             if skip:
                 eval_details.append({"side": side, "setup": setup.get("setup"), "skip": skip,
                                      "detail": setup.get("detail")})
                 continue
-            score, breakdown = se.score_side(factors, side, setup, htf_4h=htf4h, htf_1h=htf1h)
-            plan = se.plan_trade(candles, factors, side, round_px=lambda v: self.data.round_px(self.inst_id, v))
-            ok, checks = se.check_gate(candles, factors, side, score, plan, ctx)
+            score, breakdown, plan = ev["score"], ev["breakdown"], ev["plan"]
+            ok, checks = ev["ok"], ev["checks"]
             quality = {
+                "strategy_mode": strategy_mode, "venue": self.venue, "inst_id": self.inst_id,
                 "regime": regime, "regime_reason": factors.get("regime_reason"),
                 "signal_score": score, "rr": plan["rr"],
                 "atr_pct": factors.get("atr_pct"), "atr_pctile": factors.get("atr_pctile"),
@@ -694,6 +813,11 @@ class Autopilot:
     # ---------- 节流：防无休止做单 ----------
     def _open_block_reason(self, now_ms: int) -> str | None:
         cfg = self.config()
+        pending = db.query_one(
+            "SELECT cl_ord_id FROM orders WHERE venue=? AND source LIKE 'autopilot:%' "
+            "AND state IN ('pending_submit','live','partially_filled','unknown') LIMIT 1", (self.venue,))
+        if pending:
+            return f"已有自动驾驶订单等待成交确认：{pending['cl_ord_id']}"
         if self._sleep_until and now_ms < self._sleep_until:
             remain = (self._sleep_until - now_ms) / 60000
             return f"连亏休眠中（剩余 {remain:.0f} 分钟）"
@@ -701,7 +825,7 @@ class Autopilot:
         if cooldown_ms > 0 and self._last_close_ts and now_ms - self._last_close_ts < cooldown_ms:
             return f"平仓冷却中（{cfg.get('cooldown_min', 15):.0f} 分钟内不开新仓）"
         cap = int(cfg.get("max_opens_per_day", 20))
-        day = time.strftime("%Y-%m-%d")
+        day = time.strftime("%Y-%m-%d", time.gmtime())
         if day != self._daily_key:
             self._daily_key = day
             self._daily_opens = 0
@@ -715,31 +839,12 @@ class Autopilot:
         return None
 
     def _update_loss_streak(self, inst_id: str | None = None) -> None:
-        try:
-            rt = compute_round_trips(venue=self.venue, inst_id=inst_id or self.inst_id, limit=1)
-            rows = rt.get("closed") or []
-            if not rows:
-                return
-            pnl = float(rows[-1].get("pnl") or 0)
-            self._daily_realized_pnl += pnl     # V2 累加当日已实现盈亏（供每日风险限制）
-            if pnl < 0:
-                self._loss_streak += 1
-            else:
-                self._loss_streak = 0
-                return
-            cfg = self.config()
-            n = int(cfg.get("loss_pause_n", 3))
-            if n > 0 and self._loss_streak >= n:
-                mins = float(cfg.get("loss_pause_min", 60))
-                self._sleep_until = int(time.time() * 1000) + mins * 60_000
-                self._loss_streak = 0
-                self._notify(
-                    "autopilot_sleep", "warning",
-                    f"连续亏损 {n} 笔，自动驾驶强制休眠 {mins:.0f} 分钟",
-                    {"sleep_until": self._sleep_until},
-                )
-        except Exception as e:
-            log.warning("连亏统计失败: %s", e)
+        previous_sleep = self._sleep_until
+        self._refresh_trade_state()
+        if self._sleep_until > previous_sleep and self._sleep_until > int(time.time() * 1000):
+            self._notify("autopilot_sleep", "warning",
+                         f"连续亏损 {self._loss_streak} 轮，自动驾驶休眠；亏损记录继续保留",
+                         {"sleep_until": self._sleep_until})
 
     def _risk_tier(self, dd_pct: float, daily_pnl: float, cfg: dict) -> tuple[str, float]:
         """策略风控降档（任务书第三十四）：normal/reduced/minimum/paused。
@@ -760,6 +865,18 @@ class Autopilot:
     # ---------- 开仓（风险预算 + 决策价偏差守卫） ----------
     async def _open_position(self, side: str, plan: dict, quality: dict, acct: dict,
                              dd_pct: float, cfg: dict) -> None:
+        if self._opening:
+            return
+        self._opening = True
+        try:
+            await self._open_position_locked(side, plan, quality, acct, dd_pct, cfg)
+        finally:
+            self._opening = False
+
+    async def _open_position_locked(self, side: str, plan: dict, quality: dict, acct: dict,
+                                    dd_pct: float, cfg: dict) -> None:
+        if self.venue == "okx" and not self._live_ready():
+            return
         last_px = self.data.last_price(self.inst_id)
         if last_px <= 0:
             return
@@ -789,7 +906,7 @@ class Autopilot:
         # V2 风控降档（任务书第三十四）：策略级仓位倍率（normal1.0/reduced0.5/minimum0.25/paused停）
         _tier, mult = self._risk_tier(dd_pct, self._daily_realized_pnl, cfg)
         # P0-4：auto_reduce_liq 提示（可用资金占比低）→ 新开仓再降 50%（保守，不自动平仓）
-        if self.risk and (self.risk.state.get("reduce_hint")):
+        if self.risk and self.risk.reduce_hint(self.venue):
             mult *= 0.5
         if mult == 0.0:
             self._notify("autopilot_skip", "warning",
@@ -825,8 +942,7 @@ class Autopilot:
                     if not o:
                         continue
                     state = o.get("state", "")
-                    if state in ("filled", "canceled", "partially_canceled", "failed",
-                                 "partially_filled"):
+                    if state in ("filled", "canceled", "partially_canceled", "failed"):
                         filled_sz = float(o.get("filled_sz") or 0)
                         fill_px = float(o.get("avg_px") or fill_px) or fill_px
                         break
@@ -839,8 +955,10 @@ class Autopilot:
                                  f"开仓单 {cl_ord_id} 未成交（IOC保护价外），放弃开仓",
                                  {"state": o.get("state") if o else "unknown", "cl_ord_id": cl_ord_id})
                     return
+            if filled_sz <= 0:
+                return
             entry = fill_px
-            sz = filled_sz if filled_sz > 0 else float(row.get("sz") or sz_base)
+            sz = filled_sz
             risk_dist = abs(entry - plan["sl"])
             if risk_dist <= 0:
                 return
@@ -870,16 +988,18 @@ class Autopilot:
                 "mfe_px": entry, "mae_px": entry,
                 "venue": self.venue,
                 "leverage": leverage,
-                "margin": round(notional * mult, 4),
+                "td_mode": row.get("td_mode"), "ccy": row.get("margin_ccy"),
+                "margin": round(sz * self._sz_venue_to_intent(self.inst_id, 1) * entry / leverage, 4),
                 "liq_px": self.data.round_px(self.inst_id, entry * (1 - sign * (1.0 / leverage - 0.005))) if leverage > 1 else None,
             }
             self.positions[self.inst_id]["bars_since_open"] = 0
             self.last_action = side
-            day = time.strftime("%Y-%m-%d")
+            day = time.strftime("%Y-%m-%d", time.gmtime())
             if day != self._daily_key:
                 self._daily_key = day
                 self._daily_opens = 0
             self._daily_opens += 1
+            self._save_trade_state()
             self._sync_delegated()                 # P0-2：新增持仓 → 行情中心追订 ticker/candle
             venue_tag = "实盘" if self.venue == "okx" else "模拟"
             lev_tag = f" {leverage}x杠杆" if leverage > 1 else ""
@@ -949,6 +1069,35 @@ class Autopilot:
                 return float(base_sz) / ct
         return float(base_sz)
 
+    def _select_venue_position(self, inst_id: str, acct: dict) -> dict | None:
+        """Match the tracked position identity; never guess among hedge/margin positions."""
+        candidates = [p for p in (acct.get("positions") or [])
+                      if p.get("inst_id") == inst_id and float(p.get("sz") or 0) > 0]
+        if not candidates:
+            return None
+        tracked = self.positions.get(inst_id)
+        matching = candidates
+        if tracked:
+            matching = [p for p in candidates
+                        if p.get("side", "long") == tracked.get("side", "long")
+                        and (not tracked.get("td_mode") or p.get("td_mode") == tracked["td_mode"])
+                        and (not tracked.get("ccy") or p.get("ccy") == tracked["ccy"])]
+        if len(matching) == 1:
+            return matching[0]
+        reason = "实际仓位方向或保证金模式与托管记录冲突" if not matching else "同一标的存在多个无法唯一匹配的仓位"
+        message = f"{inst_id} {reason}，已拒绝自动收养或减仓，请核实仓位"
+        now = int(time.time() * 1000)
+        notices = getattr(self, "_position_conflict_notify_ts", {})
+        self._position_conflict_notify_ts = notices
+        key = (self.venue, inst_id)
+        if now - notices.get(key, 0) >= 60_000:
+            notices[key] = now
+            log.error(message)
+            self._notify("autopilot_position_conflict", "error", message,
+                         {"inst_id": inst_id, "venue": self.venue,
+                          "tracked": tracked, "positions": candidates})
+        raise RiskBlocked(message)
+
     def _venue_pos_sz(self, inst_id: str) -> float | None:
         """venue 侧实际持仓量（venue 口径）：无持仓返回 0.0，读不到返回 None。"""
         try:
@@ -956,10 +1105,8 @@ class Autopilot:
         except Exception as e:
             log.debug("venue 持仓读取失败 %s: %s", inst_id, e)
             return None
-        for p in (acct.get("positions") or []):
-            if (p.get("inst_id") or "") == inst_id:
-                return float(p.get("sz") or 0)
-        return 0.0
+        position = self._select_venue_position(inst_id, acct)
+        return float(position.get("sz") or 0) if position else 0.0
 
     def _post_close_size(self, inst_id: str, cur_venue: float, submit_venue: float,
                          filled_venue: float) -> float:
@@ -971,7 +1118,7 @@ class Autopilot:
         venue_sz = self._venue_pos_sz(inst_id)
         if venue_sz is not None and venue_sz < cur_venue - 1e-12:
             return max(0.0, venue_sz)
-        used = filled_venue if filled_venue > 0 else submit_venue
+        used = max(0.0, filled_venue)
         return max(0.0, cur_venue - used)
 
     async def _on_close_failed(self, inst_id: str, reason: str, err: Exception) -> None:
@@ -1071,9 +1218,15 @@ class Autopilot:
                 log.warning("交易所止损同步被拒 %s：新价 %s 非有利方向（上次 %s）", inst_id, sl, prev_px)
                 return
         try:
+            product_args = {}
+            if pos.get("td_mode"):
+                product_args["td_mode"] = pos["td_mode"]
+            if pos.get("ccy"):
+                product_args["margin_ccy"] = pos["ccy"]
             res = await sync(inst_id, sl, pos_side=pos.get("side", "long"),
                              sz=float(pos.get("sz") or 0),
-                             algo_id=(prev.get("algo_id") or None) if prev.get("ok") else None)
+                             algo_id=(prev.get("algo_id") or None) if prev.get("ok") else None,
+                             **product_args)
         except Exception as e:
             res = {"ok": False, "mode": None, "err": str(e)}
         ok = bool(res.get("ok"))
@@ -1135,7 +1288,8 @@ class Autopilot:
         if find is None:
             return
         try:
-            found = await find(inst_id, pos.get("side", "long"))
+            args = {k: v for k, v in {"td_mode": pos.get("td_mode"), "margin_ccy": pos.get("ccy")}.items() if v}
+            found = await find(inst_id, pos.get("side", "long"), **args)
         except Exception as e:
             log.warning("读取交易所已有止损失败 %s：%s", inst_id, e)
             return
@@ -1144,11 +1298,26 @@ class Autopilot:
                               "reason": "重启恢复", "source": "recovered",
                               "algo_id": found["algo_id"], "ts": int(time.time() * 1000),
                               "mode": "", "canceled": 0, "cancel_errors": 0, "fail_count": 0, "err": ""}
+            recovered = pos["exch_sl"]["px"]
+            if recovered > 0:
+                pos["sl_px"] = min(pos["sl_px"], recovered) if pos.get("side") == "short" else max(pos["sl_px"], recovered)
             log.info("已恢复交易所止损记录 %s：algo=%s slTriggerPx=%s",
                      inst_id, found["algo_id"], found.get("sl_trigger_px"))
 
     async def _close_position(self, inst_id: str | None = None, reason: str = "",
                               sz: float | None = None) -> dict:
+        inst_id = inst_id or self.inst_id
+        lock = self._close_locks.setdefault(inst_id, asyncio.Lock())
+        if lock.locked():
+            return {"ok": False, "reason": "close_pending", "filled": 0.0}
+        async with lock:
+            try:
+                return await self._close_position_locked(inst_id, reason, sz)
+            finally:
+                self._save_trade_state()
+
+    async def _close_position_locked(self, inst_id: str, reason: str,
+                                     sz: float | None) -> dict:
         """平仓：数量规格化防 dust + 失败可见 + 平仓后与 venue 对账。
 
         1) 平仓量先经 plan_close_sz 规划：分批低于最小下单量则跳过；平仓后会留下
@@ -1196,15 +1365,40 @@ class Autopilot:
         submit_base = float(plan["submit"])
         submit_venue = self._sz_intent_to_venue(inst_id, submit_base)
         try:
-            row = await self._executor().place_intent({
-                "inst_id": inst_id, "side": close_side, "ord_type": "market",
-                "sz_base": submit_base, "reduce_only": True, "source": "autopilot:close",
-                "leverage": int(pos.get("leverage", 1) or 1),
-            })
+            pending = pos.get("pending_close")
+            if pending:
+                row = db.query_one("SELECT * FROM orders WHERE cl_ord_id=?", (pending["cl_ord_id"],))
+                if row is None:
+                    raise RiskBlocked("待确认平仓单记录缺失，禁止重复提交")
+                submit_venue = float(pending["requested"])
+            else:
+                row = await self._executor().place_intent({
+                    "inst_id": inst_id, "side": close_side, "ord_type": "market",
+                    "sz_base": submit_base, "reduce_only": True, "source": "autopilot:close",
+                    "leverage": int(pos.get("leverage", 1) or 1),
+                    "td_mode": pos.get("td_mode"), "margin_ccy": pos.get("ccy"),
+                })
+                if self.venue == "okx" and row and row.get("cl_ord_id"):
+                    pos["pending_close"] = {"cl_ord_id": row["cl_ord_id"], "requested": submit_venue}
+                    self._save_trade_state()
+            if self.venue == "okx" and row and row.get("cl_ord_id"):
+                terminal = {"filled", "canceled", "partially_canceled", "failed", "dead"}
+                for attempt in range(30):
+                    row = db.query_one("SELECT * FROM orders WHERE cl_ord_id=?", (row["cl_ord_id"],))
+                    if row["state"] in terminal:
+                        break
+                    if attempt in (0, 15) and hasattr(self._executor(), "_sync_single_order"):
+                        await self._executor()._sync_single_order(row)
+                    await asyncio.sleep(0.2)
+                if row["state"] not in terminal:
+                    # Unknown or partial status must retain the order identity across
+                    # ticks/restarts. A new close would otherwise double-submit.
+                    return {"ok": False, "reason": "close_pending", "filled": 0.0}
+                pos.pop("pending_close", None)
         except Exception as e:
             await self._on_close_failed(inst_id, reason, e)
             return {"ok": False, "reason": "exception", "error": str(e)}
-        if not row or row.get("state") == "dead":
+        if not row or row.get("state") in ("dead", "failed"):
             await self._on_close_failed(inst_id, reason, RuntimeError("平仓单未被接受（state=dead/空）"))
             return {"ok": False, "reason": "rejected"}
 
@@ -1220,13 +1414,19 @@ class Autopilot:
         new_venue = self._post_close_size(inst_id, cur_venue, submit_venue, filled_venue)
         _step, min_sz, unit = self.data.spec_step(inst_id)
         new_base = self._sz_venue_to_intent(inst_id, new_venue)
+        actual_filled = max(0.0, cur_venue - new_venue)
+        if actual_filled <= 1e-12:
+            return {"ok": False, "reason": "unfilled", "filled": 0.0}
 
         if new_venue <= 0 or (min_sz > 0 and new_base < min_sz - 1e-12):
             if new_venue > 0:
                 # 平掉后才暴露出"剩余低于最小下单量"→ 立即按 dust 收尾，不留给下一轮
                 self._handle_untradable(inst_id, new_venue,
                                         f"平仓后剩余 {new_venue:g} {unit} 低于最小下单量 {min_sz:g}")
-                return {"ok": True, "fully": True, "filled": submit_venue, "dust": True}
+                self._last_close_ts = int(time.time() * 1000)
+                self._update_loss_streak(inst_id)
+                self._journal_close(inst_id, pos, reason)
+                return {"ok": True, "fully": True, "filled": actual_filled, "requested": submit_venue, "dust": True}
             self._last_close_ts = int(time.time() * 1000)
             self._update_loss_streak(inst_id)
             self._journal_close(inst_id, pos, reason)   # 落库用的仍是平仓前的 sz/orig_sz
@@ -1238,7 +1438,7 @@ class Autopilot:
                          f"{dir_tag} {submit_venue:.6f}（全部，{reason}）",
                          {"reason": reason, "sz": submit_venue, "fully": True, "side": pos.get("side")})
             log.info("autopilot %s sz=%.6f reason=%s fully=True", dir_tag, submit_venue, reason)
-            return {"ok": True, "fully": True, "filled": submit_venue}
+            return {"ok": True, "fully": True, "filled": actual_filled, "requested": submit_venue}
 
         pos["sz"] = new_venue                        # P0-3：本地数量=venue 实际剩余
         self._notify("autopilot_close", "info",
@@ -1247,7 +1447,7 @@ class Autopilot:
                       "side": pos.get("side"), "left": new_venue})
         log.info("autopilot %s sz=%.6f reason=%s fully=False left=%.6f",
                  dir_tag, submit_venue, reason, new_venue)
-        return {"ok": True, "fully": False, "filled": submit_venue, "left": new_venue}
+        return {"ok": True, "fully": False, "filled": actual_filled, "requested": submit_venue, "left": new_venue}
 
     async def _sync_from_exchange(self, inst_id: str) -> None:
         """P0-4：从交易所账户同步指定标的的持仓状态，纠正本地幽灵持仓。
@@ -1256,21 +1456,17 @@ class Autopilot:
         覆盖本地 positions（或清仓后重新 discover）。"""
         log.warning("autopilot _sync_from_exchange: 开始同步 %s", inst_id)
         try:
-            acct = await self._account_summary()
+            if self.venue == "okx" and hasattr(self.svc.account, "refresh"):
+                await self.svc.account.refresh()
+            acct = self._account_summary()
         except Exception as e:
             log.error("_sync_from_exchange 获取账户失败: %s", e)
             return
-        # 查找交易所侧该标的的仓位
-        exchange_pos = None
-        for p in (acct.get("positions") or []):
-            if p.get("inst_id") == inst_id and float(p.get("pos") or 0) != 0:
-                exchange_pos = {
-                    "inst_id": inst_id,
-                    "side": p.get("pos_side", "long"),
-                    "sz": float(p.get("pos") or 0),
-                    "entry_px": float(p.get("avg_px") or 0),
-                }
-                break
+        try:
+            exchange_pos = self._select_venue_position(inst_id, acct)
+        except RiskBlocked:
+            # An opposite or ambiguous position cannot replace a recorded protection plan.
+            return
         local_pos = self.positions.get(inst_id)
         if exchange_pos is None:
             if local_pos:
@@ -1281,6 +1477,9 @@ class Autopilot:
         if local_pos:
             local_pos["sz"] = exchange_pos["sz"]
             local_pos["entry_px"] = exchange_pos.get("entry_px", local_pos["entry_px"])
+            for key in ("side", "td_mode", "ccy"):
+                if exchange_pos.get(key):
+                    local_pos[key] = exchange_pos[key]
             log.info("_sync_from_exchange: %s 已对齐 sz=%.6f", inst_id, exchange_pos["sz"])
         else:
             log.warning("_sync_from_exchange: 交易所 %s 有仓位但本地无，收养", inst_id)
@@ -1289,6 +1488,14 @@ class Autopilot:
 
     # ---------- 持仓管理（tick 级，优先级从高到低，全本地确定性） ----------
     async def _manage_position(self, inst_id: str, px: float) -> None:
+        self._managing += 1
+        try:
+            await self._manage_position_tick(inst_id, px)
+        finally:
+            self._save_trade_state()
+            self._managing -= 1
+
+    async def _manage_position_tick(self, inst_id: str, px: float) -> None:
         pos = self.positions.get(inst_id)
         if not pos or not px:
             return
@@ -1327,21 +1534,30 @@ class Autopilot:
             reason = "止损触发" if (pos["sl_px"] > pos["entry_px"] if is_short else pos["sl_px"] < pos["entry_px"]) else "保本止损触发"
             await self._close_position(inst_id, reason=f"{reason} @ {px:.2f}")
             return
-        # 2. TP1：1R 平 25% + 止损推保本
-        tp1_hit = (px <= pos["tp1_px"]) if is_short else (px >= pos["tp1_px"])
-        if not pos["tp1_done"] and tp1_hit:
-            pos["tp1_done"] = True
-            pos["sl_px"] = pos["entry_px"]  # 保本
-            await self._close_position(inst_id, reason=f"TP1 到达 1R 平 25% @ {px:.2f}",
-                                       sz=pos["orig_sz"] * TP1_PCT)
-            await self._sync_exchange_sl(inst_id, pos, "TP1 保本")   # 交易所侧止损跟随到保本
-            return
-        # 3. TP2：2R 平 35% + 激活 trailing
-        tp2_hit = (px <= pos["tp2_px"]) if is_short else (px >= pos["tp2_px"])
-        if not pos["tp2_done"] and tp2_hit:
-            pos["tp2_done"] = True
-            await self._close_position(inst_id, reason=f"TP2 到达 2R 平 35% @ {px:.2f}",
-                                       sz=pos["orig_sz"] * TP2_PCT)
+        # TP flags and breakeven may only advance after confirmed fills.
+        if pos.get("tp1_done") and pos.get("breakeven_pending"):
+            await self._move_net_breakeven(inst_id, pos, px)
+        for stage, fraction, multiple in ((1, TP1_PCT, TP1_R), (2, TP2_PCT, TP2_R)):
+            key = f"tp{stage}"
+            hit = px <= pos[f"{key}_px"] if is_short else px >= pos[f"{key}_px"]
+            if pos.get(f"{key}_done") or not hit:
+                continue
+            if time.time() < pos.get(f"{key}_retry_after", 0):
+                return
+            target = pos["orig_sz"] * fraction - pos.get(f"{key}_filled", 0.0)
+            result = await self._close_position(inst_id, reason=f"TP{stage} 到达 {multiple:g}R @ {px:.2f}",
+                                                sz=target)
+            if not result.get("ok") or result.get("filled", 0) <= 0:
+                pos[f"{key}_retry_after"] = time.time() + 5
+                return
+            pos[f"{key}_filled"] = pos.get(f"{key}_filled", 0.0) + result["filled"]
+            if result.get("fully"):
+                return
+            if result["filled"] + 1e-12 >= result.get("requested", target):
+                pos[f"{key}_done"] = True
+                if stage == 1:
+                    pos["breakeven_pending"] = True
+                    await self._move_net_breakeven(inst_id, pos, px)
             return
         # 4. trailing（TP2 后）
         if pos["tp2_done"]:
@@ -1374,12 +1590,48 @@ class Autopilot:
         if not pos["tp1_done"] and pos.get("bars_since_open", 0) >= TIME_STOP_BARS and floating_loss:
             await self._close_position(inst_id, reason=f"时间止损：{pos.get('bars_since_open', 0)} 根 bar 未达 TP1 且浮亏")
 
+    async def _move_net_breakeven(self, inst_id: str, pos: dict, px: float) -> None:
+        rt = compute_round_trips(venue=self.venue, inst_id=inst_id, limit=100000)
+        rows = rt.get("open_rounds", [])
+        match = next((r for r in rows if r.get("open_cl_ord_id") == pos.get("cl_ord_id")), None)
+        if not match or not match.get("accounting_complete"):
+            pos["breakeven_unavailable"] = "缺少完整开仓/成交费用记录，保留当前止损"
+            return
+        lot = float((self.data.instrument(inst_id) or {}).get("lotSz") or 0)
+        if abs(float(match["remaining_sz"]) - float(pos["sz"])) > max(1e-12, lot / 2):
+            pos["breakeven_unavailable"] = "成交账簿与实际剩余仓位未对齐，保留当前止损"
+            return
+        trigger = net_breakeven_trigger(
+            side=pos["side"], entry=float(match.get("remaining_open_px") or match["open_px"]),
+            remaining_base=float(match["remaining_sz"]) * float(match["ct_val"]),
+            realized_gross=float(match["realized_gross"]), paid_fees=float(match["fee"]),
+            exit_fee_rate=se.FEE_TAKER, slippage=se.SLIP_PCT)
+        if trigger is None:
+            return
+        pos["breakeven_basis"] = "交易费用与滑点预估；未包含借币利息、资金费或跳空"
+        tick = float((self.data.instrument(inst_id) or {}).get("tickSz") or 0)
+        if tick:
+            trigger = (math.floor(trigger / tick + 1e-9) if pos["side"] == "short"
+                       else math.ceil(trigger / tick - 1e-9)) * tick
+        pos["net_breakeven_px"] = trigger
+        # Do not place a newly calculated stop beyond the current market.
+        if (pos["side"] == "short" and trigger <= px) or (pos["side"] != "short" and trigger >= px):
+            return
+        old = pos["sl_px"]
+        pos["sl_px"] = min(old, trigger) if pos["side"] == "short" else max(old, trigger)
+        pos["breakeven_pending"] = False
+        if pos["sl_px"] != old:
+            await self._sync_exchange_sl(inst_id, pos, "TP1 净保本（含费用预估）")
+
     # ---------- 交易归因落库（P2-10 MFE/MAE journal） ----------
     def _journal_close(self, inst_id: str, pos: dict, reason: str) -> None:
         """平仓后写入 trade_journal：每笔真实交易可解释"为什么开/为什么平/最大浮盈浮亏"。"""
         try:
             entry = float(pos.get("entry_px") or 0)
-            exit_px = self.data.last_price(inst_id) or entry
+            rt = compute_round_trips(venue=self.venue, inst_id=inst_id, limit=100000)
+            complete = [r for r in rt.get("rounds", []) if r.get("open_cl_ord_id") == pos.get("cl_ord_id")]
+            trade = complete[-1] if complete else None
+            exit_px = float(trade["close_px"]) if trade else (self.data.last_price(inst_id) or entry)
             is_short = pos.get("side") == "short"
             risk_dist = float(pos.get("risk_dist") or 0)
             mfe_px = float(pos.get("mfe_px") or entry)
@@ -1387,7 +1639,8 @@ class Autopilot:
             mfe_r = abs(mfe_px - entry) / risk_dist if risk_dist > 0 else 0.0
             mae_r = abs(mae_px - entry) / risk_dist if risk_dist > 0 else 0.0
             sign = -1 if is_short else 1
-            pnl = (exit_px - entry) * sign * float(pos.get("sz") or 0)
+            pnl = trade.get("pnl") if trade else None
+            fees = trade.get("fee") if trade else None
             db.execute(
                 "INSERT INTO trade_journal (ts, venue, inst_id, side, entry_px, exit_px, sz,"
                 " sl_px, tp1_px, tp2_px, mfe_px, mae_px, mfe_r, mae_r, pnl, fees, leverage,"
@@ -1398,7 +1651,7 @@ class Autopilot:
                  round(entry, 8), round(exit_px, 8), float(pos.get("orig_sz") or pos.get("sz") or 0),
                  pos.get("sl_px"), pos.get("tp1_px"), pos.get("tp2_px"),
                  round(mfe_px, 8), round(mae_px, 8), round(mfe_r, 3), round(mae_r, 3),
-                 round(pnl, 6), 0.0, int(pos.get("leverage") or 1), pos.get("risk_tier", "-"),
+                 (round(pnl, 6) if pnl is not None else None), fees, int(pos.get("leverage") or 1), pos.get("risk_tier", "-"),
                  pos.get("regime", "-"), pos.get("setup", "-"), pos.get("signal_score"),
                  pos.get("htf_4h"), pos.get("htf_1h"), reason,
                  int(pos.get("bars_since_open") or 0), int(pos.get("open_ts") or 0),
@@ -1430,6 +1683,7 @@ class Autopilot:
         self._close_retries.clear()
         self._close_fail_notify_ts.clear()
         self._sync_delegated()                     # P0-2：重置后同步退订行情
+        self._save_trade_state()
 
     def on_venue_switch(self) -> None:
         """切换 venue 时调用：清仓位追踪 + 重置节流，各 venue 独立。
@@ -1439,13 +1693,7 @@ class Autopilot:
         切回该 venue 时会再次发现收养。"""
         self.positions = {}
         self._sync_delegated()                     # P0-2：清仓后同步退订行情
-        self._last_close_ts = 0
-        self._daily_key = ""
-        self._daily_opens = 0
-        self._loss_streak = 0
-        self._sleep_until = 0
-        self._paper_peak_equity = 0.0
-        self._peak_venue = None
+        self._restore_trade_state()
         # dust 记录按 venue 隔离：切走时清掉旧 venue 的，避免误报/混淆
         self._dust_notes.clear()
         self._dust_notified.clear()
@@ -1456,22 +1704,17 @@ class Autopilot:
             acct = self._account_summary()
             self._discover_position(acct)
             self._sync_delegated()                 # P0-2：收养持仓后同步行情订阅
-            # 重置峰值到当前权益（防跳变误触回撤）
+            # Preserve each venue's historical peak across mode switches.
             equity = float(acct.get("equity", 0))
-            self._paper_peak_equity = equity
+            self._paper_peak_equity = max(self._paper_peak_equity, equity)
             self._peak_venue = self.venue
+            self._save_trade_state()
         except Exception:
             log.debug("on_venue_switch: 持仓发现延迟到 _decide_and_act")
-        # 按新 venue 的 enabled 状态启动/停止 autopilot 任务
-        cfg = self.config()
-        if cfg.get("enabled"):
-            if self._task is None:
-                asyncio.ensure_future(self.start())
-                log.info("on_venue_switch: 新 venue %s autopilot enabled → 启动任务", self.venue)
-        else:
-            if self._task is not None:
-                asyncio.ensure_future(self.stop())
-                log.info("on_venue_switch: 新 venue %s autopilot disabled → 停止任务", self.venue)
+        # enabled only controls new entries. Existing positions still require
+        # tick stops and bar exits when switching to a braked venue.
+        if self._task is None:
+            asyncio.ensure_future(self.start())
 
     def on_instrument_switch(self, prev_inst: str) -> None:
         """切换驾驶标的时调用（安全语义）：
@@ -1505,7 +1748,7 @@ class Autopilot:
             "sleeping": now_ms < self._sleep_until,
             "sleep_until": self._sleep_until,
             "cooldown_until": cooldown_until if now_ms < cooldown_until else 0,
-            "opens_today": self._daily_opens if self._daily_key == time.strftime("%Y-%m-%d") else 0,
+            "opens_today": self._daily_opens if self._daily_key == time.strftime("%Y-%m-%d", time.gmtime()) else 0,
             "max_opens_per_day": int(cfg.get("max_opens_per_day", 20)),
             "loss_streak": self._loss_streak,
             "cooldown_min": cfg.get("cooldown_min", 15),
@@ -1555,6 +1798,7 @@ class Autopilot:
             "throttle": self.throttle_status(),
             "mode": cfg.get("mode", "normal"),
             "strategy_mode": cfg.get("strategy_mode", "official"),
+            "cost_model": self.paper.cost_model() if self.venue == "paper" and hasattr(getattr(self, "paper", None), "cost_model") else None,
             "leverage": int(cfg.get("leverage", 1) or 1),
             "leverage_cap": getattr(self.risk, "lever_cap", config.LEVERAGE_CAP)
               if self.risk else config.LEVERAGE_CAP,

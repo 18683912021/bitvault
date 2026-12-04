@@ -79,14 +79,12 @@ class Services:
         return False
 
     def set_venue(self, venue: str, force: bool = False) -> str:
-        """切换系统级模式。okx 模式若未连 Key，自动落回 paper（安全兜底，不报错）。
+        """切换系统级模式。未连接 Key 的 okx 保持离线，不允许跨账本回退。
 
         P0-3：从 okx 切换到 paper 时，若 OKX 实盘仍有非零仓位，默认拒绝切换
-        （防止实盘持仓脱管）。force=True 可强制切换（如 API Key 被断开时）。"""
+        （防止实盘持仓脱管）。force=True 可显式确认持仓脱管风险。"""
         if venue not in ("paper", "okx"):
-            venue = "paper"
-        if venue == "okx" and not self.has_key():
-            venue = "paper"   # 未连 Key 不能进实盘，静默落回模拟
+            raise ValueError("venue 仅支持 paper/okx")
         # P0-3：实盘有持仓 → 切 paper 必须显式 force（API 层会先调 check 拒绝）
         if venue == "paper" and self.venue == "okx" and self.has_real_positions() and not force:
             log.warning("拒绝切换 venue okx→paper：OKX 实盘仍有非零持仓，脱管风险")
@@ -165,8 +163,6 @@ class Services:
         await self.paper.start()
         # Autopilot（纯规则自动驾驶）
         self.brain = Autopilot(self.data, self.paper, self.risk)
-        self.brain.bind_svc(self)   # 注入容器：autopilot 据此读取系统级 venue + 实盘 oms/account
-        await self.brain.start()
         self.manager = StrategyManager(oms=None, risk=self.risk, account=None, data=self.data,
                                        paper_oms=self.paper)
         await self.manager.start()
@@ -180,9 +176,11 @@ class Services:
                 await self.rebuild_connection(row)
             except Exception as e:
                 log.error("恢复 Key 连接失败: %s", e)
-        # 恢复上次系统级模式（venue）。若上次是 okx 但当前 Key 已断，set_venue 自动落回 paper。
+        # 先确定交易账户，再加载该账户的持久仓位；启动循环前完成，避免纸面仓位进入实盘。
         saved_venue = db.get_setting("system_venue") or "paper"
-        self.venue = self.set_venue(saved_venue if isinstance(saved_venue, str) else "paper")
+        self.venue = self.set_venue(saved_venue if saved_venue in ("paper", "okx") else "paper")
+        self.brain.bind_svc(self)
+        await self.brain.start()
         log.info("BitVault 后端就绪 env=%s venue=%s", self.env, self.venue)
 
     async def _time_loop(self) -> None:
@@ -236,12 +234,9 @@ class Services:
         self.risk.oms = None
         self.risk.account = None
         self.risk.env = "none"
-        # Key 断开时若在实盘模式，安全落回模拟（autopilot 下次决策会自动用 paper 引擎）
+        # Key 断开不改变账户身份或托管仓位；实盘执行器缺失时由下单入口 fail-closed。
         if self.venue == "okx":
-            self.venue = "paper"
-            db.set_setting("system_venue", "paper")
-            event_bus.publish("venue", {"venue": "paper"})
-            log.info("Key 断开，系统级模式自动落回 paper")
+            log.warning("Key 已断开，保留 okx 模式与仓位记录，等待重新连接")
         if self.manager:
             self.manager.oms = None
             self.manager.account = None
@@ -279,6 +274,7 @@ class Services:
         )
         self.private_ws.set_channels([
             {"channel": "orders", "instType": "SPOT"},
+            {"channel": "orders", "instType": "MARGIN"},
             {"channel": "orders", "instType": "SWAP"},
             {"channel": "account"},
         ])

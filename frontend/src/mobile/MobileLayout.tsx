@@ -9,6 +9,7 @@ import { useAppStore } from '../store/useAppStore';
 import { useMarketStore } from '../store/useMarketStore';
 import { getBrainStatus, stopAutopilot, setVenue as apiSetVenue } from '../api/endpoints';
 import { metaFromId } from '../components/InstrumentSelect';
+import { tradingProductLabel } from '../utils/tradingProduct';
 import { MSheet, MDialog, toast } from './shared';
 import MobileHome from './MobileHome';
 import MobileInstruments from './MobileInstruments';
@@ -108,7 +109,7 @@ export default function MobileLayout() {
         <button className="flex items-center gap-2" onClick={() => nav('/market')}>
           <span className="text-[16px] font-bold tracking-wide">{meta.label}</span>
           <span className="text-[11px] text-white/55 border border-white/15 rounded px-1.5 py-0.5">
-            {meta.instType === 'SWAP' ? '永续' : '现货'}
+            {tradingProductLabel(instId, st?.leverage ?? 1)}
           </span>
           {chg != null && (
             <span className={`text-[13px] font-bold ${chg >= 0 ? 'text-[#ff4d67]' : 'text-[#00d68f]'}`}>

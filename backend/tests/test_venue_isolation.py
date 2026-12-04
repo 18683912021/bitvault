@@ -3,7 +3,8 @@ import asyncio
 
 import pytest
 
-from app.strategy.manager import StrategyManager
+from app.strategy.manager import StrategyManager, InstanceContext
+from app.risk.risk_engine import RiskBlocked
 from conftest import FakeRisk
 
 
@@ -76,3 +77,43 @@ def test_stop_instance_routes_cancel_to_paper(fresh_db):
     _run(mgr.stop_instance(iid, close_position=True))
     assert iid in paper.cancels, "撤单应路由到 PaperEngine（P0-2）"
     assert len(paper.intents) == 1, "平仓请求进 PaperEngine 而非 OMS"
+
+
+def test_missing_paper_executor_cannot_fall_back_to_real_oms(fresh_db):
+    live = FakePaper()
+    mgr = StrategyManager(oms=live, risk=FakeRisk(), account=None,
+                          data=FakeData(), paper_oms=None)
+    ctx = InstanceContext(mgr, 123, "paper")
+    with pytest.raises(RiskBlocked, match="不能转入实盘"):
+        _run(ctx.submit_order({"inst_id": "BTC-USDT", "side": "buy", "sz_base": .01}))
+    with pytest.raises(RiskBlocked):
+        _run(ctx.cancel_instance_orders())
+    assert not live.intents and not live.cancels
+
+
+def test_runtime_context_routes_paper_close_without_legacy_mode_field(fresh_db):
+    iid = _mk_instance(fresh_db)
+    paper, live = FakePaper(), FakePaper()
+    mgr = StrategyManager(oms=live, risk=FakeRisk(), account=None,
+                          data=FakeData(), paper_oms=paper)
+    mgr.runtimes[iid] = {"strategy": _NoopStrategy(), "ctx": InstanceContext(mgr, iid, "paper")}
+    assert _run(mgr.close_instance_position(iid))
+    assert len(paper.intents) == 1 and not live.intents
+    _run(mgr.stop_instance(iid))
+    assert paper.cancels == [iid] and not live.cancels
+
+
+def test_non_running_live_instance_close_keeps_live_venue(fresh_db):
+    iid = _mk_instance(fresh_db, mode="live")
+    paper, live = FakePaper(), FakePaper()
+    mgr = StrategyManager(oms=live, risk=FakeRisk(), account=None,
+                          data=FakeData(), paper_oms=paper)
+    assert _run(mgr.close_instance_position(iid))
+    assert len(live.intents) == 1 and not paper.intents
+
+
+def test_unknown_instance_mode_is_not_assumed_live(fresh_db):
+    live = FakePaper()
+    mgr = StrategyManager(oms=live, risk=FakeRisk(), account=None, data=FakeData())
+    with pytest.raises(RiskBlocked):
+        _ = InstanceContext(mgr, 123, None).oms

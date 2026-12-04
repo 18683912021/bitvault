@@ -4,7 +4,7 @@ import type {
   AccountSummary, AccountConfig, Position, Order, TradeRecord,
   StrategyTemplate, StrategyInstance, BacktestListItem, BacktestDetail,
   RiskStatus, RiskEvent, Notification, AuditLog, RiskRuleEntry,
-  Mode, PaperAccount, BrainStatus, BrainHistory,
+  Mode, PaperAccount, PaperForwardValidation, BrainStatus, BrainHistory,
   RoundTripSummary, Forecast24,
 } from './types';
 
@@ -98,6 +98,7 @@ export const getRoundtrips = (venue: 'paper' | 'okx' = 'paper', limit = 200, ins
 
 // ---------- 本地模拟盘 ----------
 export const getPaperAccount = () => api.get<PaperAccount>('/paper/account');
+export const getPaperForwardValidation = () => api.get<PaperForwardValidation>('/paper/forward-validation');
 export const resetPaperAccount = (initial = 10000) =>
   api.post<{ ok: boolean; account: PaperAccount }>('/paper/reset', { initial });
 

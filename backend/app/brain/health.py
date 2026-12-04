@@ -9,10 +9,14 @@ from app.trading.roundtrips import compute_round_trips
 
 def compute_health(venue: str = "paper", limit: int = 50) -> dict:
     rt = compute_round_trips(venue=venue, limit=limit)
-    closed = rt.get("closed") or []
+    rounds = rt.get("rounds") or []
+    closed = [r for r in rounds if r.get("accounting_complete") and r.get("pnl") is not None]
+    incomplete = len(rounds) - len(closed)
     n = len(closed)
     if n == 0:
-        return {"health": "UNKNOWN", "reason": "暂无已完成交易", "n": 0}
+        return {"health": "UNKNOWN", "reason": "已完成交易费用/规格待核对" if incomplete else "暂无已完成交易",
+                "n": 0, "incomplete_rounds": incomplete,
+                "accounting_complete": rt.get("accounting_complete", True)}
     wins = [c for c in closed if float(c.get("pnl") or 0) > 0]
     losses = [c for c in closed if float(c.get("pnl") or 0) < 0]
     win_rate = len(wins) / n
@@ -38,6 +42,8 @@ def compute_health(venue: str = "paper", limit: int = 50) -> dict:
     return {
         "health": level,
         "n": n,
+        "incomplete_rounds": incomplete,
+        "accounting_complete": rt.get("accounting_complete", True),
         "win_rate": round(win_rate, 3),
         "profit_factor": round(profit_factor, 2),
         "expectancy": round(expectancy, 2),

@@ -14,6 +14,8 @@ from app import config, db
 from app.core import event_bus
 from app.exchange.okx_client import OkxApiError
 from app.risk.risk_engine import RiskBlocked
+from app.core.trading_product import resolve_trading_product
+from app.account.account_service import margin_position_details
 
 log = logging.getLogger("bitvault.oms")
 
@@ -42,6 +44,46 @@ class OMS:
         if self._reconcile_task:
             self._reconcile_task.cancel()
 
+    def _margin_position_for(self, inst_id: str, position_side: str,
+                              td_mode: str | None = None) -> dict | None:
+        matches = []
+        for p in getattr(self.account, "positions", []) or []:
+            if p.get("instId") != inst_id or not (p.get("instType") == "MARGIN" or p.get("posCcy")):
+                continue
+            try:
+                detail = margin_position_details(p)
+            except ValueError as e:
+                raise RiskBlocked(str(e)) from None
+            if detail["side"] == position_side and (not td_mode or detail["td_mode"] == td_mode):
+                matches.append(detail)
+        if len(matches) > 1:
+            raise RiskBlocked("同标的同向有多笔杠杆仓位，需明确保证金模式后操作")
+        return matches[0] if matches else None
+
+    def _margin_currency(self, ins: dict, side: str, td_mode: str,
+                          requested: str | None, reduce_only: bool) -> str:
+        cfg = self.account.account_config
+        level = str(cfg.get("acctLv") or "")
+        base, quote = ins.get("baseCcy"), ins.get("quoteCcy")
+        if not base or not quote:
+            parts = str(ins.get("instId") or "").split("-")
+            if len(parts) == 2:
+                base, quote = parts
+        if not reduce_only:
+            # OKX reduceOnly 对 MARGIN 只支持 Futures / Multi-currency 模式。
+            if level not in ("2", "3"):
+                raise RiskBlocked("杠杆现货需已确认的单币种或跨币种保证金账户模式；不会自动修改账户设置")
+            if td_mode == "isolated" and cfg.get("mgnIsoMode") not in ("automatic", "auto_transfers_ccy"):
+                raise RiskBlocked("逐仓杠杆现货需已启用自动划转模式；quick_margin/未知模式禁止自动借币开仓")
+            if td_mode == "cross" and level == "3" and cfg.get("autoLoan") is not True:
+                raise RiskBlocked("跨币种全仓自动借币未启用，禁止杠杆现货开仓")
+        ccy = requested
+        if not ccy and not reduce_only:
+            ccy = quote if side == "buy" or cfg.get("mgnIsoMode") == "auto_transfers_ccy" else base
+        if not ccy or ccy not in (base, quote):
+            raise RiskBlocked("缺少有效杠杆现货保证金币种，不能按cash下单")
+        return ccy
+
     # ================= 下单（唯一管道） =================
     async def place_intent(self, intent: dict) -> dict:
         from app.core.trade_intent import validate_intent
@@ -57,11 +99,32 @@ class OMS:
         reduce_only = bool(intent.get("reduce_only", False))
         source = intent.get("source", "manual")
         instance_id = intent.get("instance_id")
-        leverage = int(intent.get("leverage", 1) or 1)
+        leverage = intent.get("leverage", 1) or 1
 
         ins = self.data.instrument(inst_id)
         if not ins:
             raise RiskBlocked(f"未知标的 {inst_id}")
+        original = None
+        requested_mode = intent.get("td_mode")
+        if reduce_only and ins.get("instType") == "SPOT" and requested_mode != "cash":
+            original = self._margin_position_for(inst_id, "long" if side == "sell" else "short",
+                                                  requested_mode)
+            if original:
+                requested_mode = original["td_mode"]
+        try:
+            product = resolve_trading_product(ins, leverage, requested_mode, reduce_only=reduce_only)
+        except ValueError as e:
+            raise RiskBlocked(str(e)) from None
+        is_margin = product["kind"] == "margin"
+        leverage = product["leverage"]
+        if reduce_only and product["kind"] == "cash" and side == "buy":
+            raise RiskBlocked("现金现货买入会增加持仓，不能作为reduce-only减仓单")
+        is_swap = ins.get("instType") == "SWAP"
+        from app.core.trade_intent import contract_value
+        try:
+            ct_val = contract_value(ins)
+        except ValueError as e:
+            raise RiskBlocked(str(e)) from None
 
         last_px = self.data.last_price(inst_id)
         if ord_type == "market":
@@ -87,6 +150,9 @@ class OMS:
             raise RiskBlocked(str(e))
         # 红线 R4：风控检查 + 下单必须原子化（并发锁防止多单同时绕过仓位/风控限制）
         async with self._place_lock:
+            if not reduce_only and (getattr(self.account, "positions_stale", False) or
+                                    (getattr(self.account, "summary", {}) or {}).get("stale")):
+                raise RiskBlocked("交易所账户或持仓数据过期，禁止新开仓")
             self.risk.check_pretrade(
                 inst_id=inst_id, side=side, sz=sz_base, px=px, notional=notional,
                 reduce_only=reduce_only, source=source, instance_id=instance_id,
@@ -102,16 +168,31 @@ class OMS:
                     raise RiskBlocked(
                         "无法确认 OKX 账户模式（acctLv 缺失或为现货模式），禁止合约开仓。"
                         "请在 OKX 端确认账户模式后重试。")
-            td_mode = "cash" if not is_swap else (intent.get("td_mode") or "isolated")
+            td_mode = product["td_mode"]
             pos_side = self.account.pos_side_for(side, reduce_only) if is_swap else None
+            if is_swap and intent.get("pos_side") in ("long", "short", "net"):
+                pos_side = intent["pos_side"]
+            margin_ccy = ""
+            if is_margin:
+                margin_ccy = self._margin_currency(
+                    ins, side, td_mode, (original or {}).get("ccy") or intent.get("margin_ccy") or intent.get("ccy"), reduce_only)
 
             # P0-3：开仓前把杠杆真正写入交易所；失败=禁止开仓（fail-closed，绝不按错误杠杆下单）
-            if is_swap and not reduce_only and leverage > 1:
-                mgn_mode = "cross" if td_mode in ("cross", "cross_margin") else "isolated"
+            if (is_swap or is_margin) and not reduce_only:
+                mgn_mode = td_mode
                 try:
-                    await self.client.set_leverage(inst_id, str(leverage), mgn_mode)
+                    options = {}
+                    if is_margin and td_mode == "cross" and acct_lv == "3":
+                        # 跨币种全仓按借入币种设杠杆，不是按交易对或抵押币种。
+                        options["ccy"] = inst_id.split("-")[1 if side == "buy" else 0]
+                    if is_swap and td_mode == "isolated" and pos_side in ("long", "short"):
+                        options["pos_side"] = pos_side
+                    await self.client.set_leverage(inst_id, str(leverage), mgn_mode, **options)
                 except Exception as e:
                     raise RiskBlocked(f"设置 OKX 杠杆 {leverage}x 失败（{mgn_mode}）：{e}；禁止开仓")
+                # set_leverage 会让出事件循环；其间触发风控后绝不能继续发开仓单。
+                if self.risk.is_halted("okx"):
+                    raise RiskBlocked(f"设置杠杆期间发生风控熔断：{self.risk.halt_reason('okx')}")
 
             body: dict = {
                 "instId": inst_id,
@@ -126,6 +207,11 @@ class OMS:
             if is_swap:
                 body["posSide"] = pos_side
                 if reduce_only and pos_side == "net":
+                    body["reduceOnly"] = True
+            elif is_margin:
+                if td_mode == "isolated" or acct_lv == "2":
+                    body["ccy"] = margin_ccy
+                if reduce_only:
                     body["reduceOnly"] = True
             # 红线 R6：交易所侧止损/止盈单
             algo: dict = {}
@@ -146,13 +232,15 @@ class OMS:
                 "px": px, "sz": sz_base, "state": "pending_submit",
                 "source": source, "sl_trigger_px": float(intent["sl_trigger_px"]) if intent.get("sl_trigger_px") else None,
                 "reduce_only": 1 if reduce_only else 0,
+                "leverage": leverage, "ct_val": ct_val,
+                "margin_ccy": margin_ccy,
                 "created_at": now, "updated_at": now,
             }
             order_id = db.execute(
                 "INSERT INTO orders (cl_ord_id, instance_id, inst_id, td_mode, side, pos_side, ord_type,"
-                " px, sz, state, source, venue, sl_trigger_px, reduce_only, created_at, updated_at)"
+                " px, sz, state, source, venue, sl_trigger_px, reduce_only, leverage, ct_val, margin_ccy, created_at, updated_at)"
                 " VALUES (:cl_ord_id,:instance_id,:inst_id,:td_mode,:side,:pos_side,:ord_type,"
-                " :px,:sz,:state,:source,'okx',:sl_trigger_px,:reduce_only,:created_at,:updated_at)",
+                " :px,:sz,:state,:source,'okx',:sl_trigger_px,:reduce_only,:leverage,:ct_val,:margin_ccy,:created_at,:updated_at)",
                 order_row,
             )
 
@@ -225,10 +313,10 @@ class OMS:
             fill_sz = float(r.get("fillSz") or 0)
             if fill_sz > 0 and r.get("fillPx"):
                 db.execute(
-                    "INSERT OR IGNORE INTO trades (ord_id, cl_ord_id, inst_id, side, px, sz, fee, instance_id, ts)"
-                    " VALUES (?,?,?,?,?,?,?,?,?)",
+                    "INSERT OR IGNORE INTO trades (ord_id, cl_ord_id, inst_id, side, px, sz, fee, fee_ccy, instance_id, ts)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?)",
                     (r.get("ordId"), cl_ord_id, row["inst_id"], row["side"],
-                     float(r["fillPx"]), fill_sz, float(r.get("fillFee") or 0),
+                     float(r["fillPx"]), fill_sz, float(r.get("fillFee") or 0), r.get("fillFeeCcy") or r.get("feeCcy"),
                      row["instance_id"], int(r.get("uTime") or time.time() * 1000)),
                 )
             row = self._publish_order(row["id"])   # P2-1：内部已 publish，不再重复发
@@ -276,15 +364,23 @@ class OMS:
         return n
 
     async def cancel_all_orders(self) -> int:
+        # 等待已经进入提交阶段的单完成，避免熔断撤单漏掉在途开仓。
+        async with self._place_lock:
+            return await self._cancel_all_orders_unlocked()
+
+    async def _cancel_all_orders_unlocked(self) -> int:
         # P1-3：严格限定 venue='okx'
         rows = db.query(
             f"SELECT * FROM orders WHERE venue='okx' AND state IN ({','.join('?' * len(OPEN_STATES))})",
             tuple(OPEN_STATES),
         )
         n = 0
+        errors = []
         for r in rows:
             try:
-                await self.client.cancel_order(r["inst_id"], cl_ord_id=r["cl_ord_id"])
+                response = await self.client.cancel_order(r["inst_id"], cl_ord_id=r["cl_ord_id"])
+                if isinstance(response, list) and any(str(x.get("sCode", "0")) != "0" for x in response):
+                    raise RiskBlocked(f"交易所拒绝撤单 {r['cl_ord_id']}")
                 db.execute("UPDATE orders SET state='canceled', updated_at=? WHERE id=?",
                            (int(time.time() * 1000), r["id"]))
                 n += 1
@@ -292,11 +388,42 @@ class OMS:
                 if e.code in ("51400", "51401", "51402", "51503"):
                     await self._sync_single_order(r)
                     n += 1
+                else:
+                    errors.append(f"{r['cl_ord_id']}: {e}")
+            except Exception as e:
+                errors.append(f"{r['cl_ord_id']}: {e}")
         if n:
             db.add_audit("system", "cancel_all_orders", {}, f"canceled={n}")
+        if errors:
+            raise RiskBlocked("; ".join(errors))
         return n
 
-    async def find_position_sl(self, inst_id: str, pos_side: str = "long") -> dict | None:
+    def _sl_product(self, inst_id: str, pos_side: str, td_mode: str | None = None,
+                     margin_ccy: str | None = None) -> tuple[str, str | None, bool]:
+        ins = self.data.instrument(inst_id)
+        if ins.get("instType") == "SWAP":
+            matches = [p for p in getattr(self.account, "positions", []) or []
+                       if p.get("instId") == inst_id and
+                       (p.get("posSide") == pos_side or
+                        (p.get("posSide") in (None, "net") and
+                         ("long" if float(p.get("pos") or 0) > 0 else "short") == pos_side))]
+            modes = {p.get("mgnMode") for p in matches if p.get("mgnMode")}
+            if len(modes) > 1 and not td_mode:
+                raise RiskBlocked("同向合约存在多个保证金模式，不能猜测止损所属仓位")
+            return td_mode or next(iter(modes), "isolated"), None, False
+        original = self._margin_position_for(inst_id, pos_side, td_mode)
+        if original:
+            return original["td_mode"], original["ccy"], True
+        if td_mode in ("cross", "isolated"):
+            ccy = self._margin_currency(ins, "sell" if pos_side == "long" else "buy",
+                                        td_mode, margin_ccy, True)
+            return td_mode, ccy, True
+        if pos_side == "short":
+            raise RiskBlocked("未找到杠杆空仓，不能挂会买入增仓的现金现货止损")
+        return "cash", None, False
+
+    async def find_position_sl(self, inst_id: str, pos_side: str = "long",
+                                td_mode: str | None = None, margin_ccy: str | None = None) -> dict | None:
         """查找该标的上「属于本仓位方向」且尚未触发的交易所侧止损单。
 
         过滤：有 slTriggerPx、state ∈ {live, pause}、side = 平仓方向、双向模式下 posSide 匹配。
@@ -306,6 +433,7 @@ class OMS:
         if not ins:
             return None
         is_swap = ins["instType"] == "SWAP"
+        mode, ccy, _ = self._sl_product(inst_id, pos_side, td_mode, margin_ccy)
         close_side = "sell" if pos_side == "long" else "buy"
         want_pos_side = self.account.pos_side_for(close_side, True) if is_swap else None
         rows = await self.client.get_pending_algo_orders(inst_id)
@@ -318,6 +446,10 @@ class OMS:
                 continue
             if want_pos_side and r.get("posSide") and str(r["posSide"]) != want_pos_side:
                 continue
+            if r.get("tdMode") and r["tdMode"] != mode:
+                continue
+            if ccy and r.get("ccy") and r["ccy"] != ccy:
+                continue
             return {"algo_id": str(r.get("algoId") or ""),
                     "sl_trigger_px": float(r.get("slTriggerPx") or 0),
                     "sz": float(r.get("sz") or 0),
@@ -325,7 +457,8 @@ class OMS:
         return None
 
     async def sync_position_sl(self, inst_id: str, sl_px: float, pos_side: str = "long",
-                               sz: float | None = None, algo_id: str | None = None) -> dict:
+                               sz: float | None = None, algo_id: str | None = None,
+                               td_mode: str | None = None, margin_ccy: str | None = None) -> dict:
         """把交易所侧止损同步到新的 sl_px（安全版：任何路径都不留"无保护"窗口）。
 
         按优先级：
@@ -346,6 +479,10 @@ class OMS:
         if not sz or float(sz) <= 0:
             return {"ok": False, "mode": None, "err": "缺少持仓量（sz），拒绝挂止损"}
         is_swap = ins["instType"] == "SWAP"
+        try:
+            mode, ccy, is_margin = self._sl_product(inst_id, pos_side, td_mode, margin_ccy)
+        except RiskBlocked as e:
+            return {"ok": False, "mode": None, "err": str(e)}
         close_side = "sell" if pos_side == "long" else "buy"
         want_pos_side = self.account.pos_side_for(close_side, True) if is_swap else None
         new_sz = str(sz)
@@ -356,7 +493,7 @@ class OMS:
             target = {"algo_id": algo_id}
         else:
             try:
-                target = await self.find_position_sl(inst_id, pos_side)
+                target = await self.find_position_sl(inst_id, pos_side, td_mode, margin_ccy)
             except Exception as e:
                 db.add_audit("system", "sync_exchange_sl",
                              {"inst_id": inst_id, "sl_px": trigger, "stage": "query"},
@@ -389,7 +526,7 @@ class OMS:
         # ---- 3) 先挂新：失败则旧单仍在，保护不中断 ----
         body: dict = {
             "instId": inst_id,
-            "tdMode": "cash" if not is_swap else "isolated",
+            "tdMode": mode,
             "side": close_side,
             "ordType": "conditional",
             "sz": new_sz,
@@ -400,6 +537,10 @@ class OMS:
             body["posSide"] = want_pos_side
             if body["posSide"] == "net":
                 body["reduceOnly"] = True
+        elif is_margin:
+            body["reduceOnly"] = True
+            if mode == "isolated" or str(self.account.account_config.get("acctLv")) == "2":
+                body["ccy"] = ccy
         try:
             resp = await self.client.place_algo_order(body)
         except Exception as e:
@@ -433,6 +574,10 @@ class OMS:
                     continue
                 if want_pos_side and r.get("posSide") and str(r["posSide"]) != want_pos_side:
                     continue
+                if r.get("tdMode") and r["tdMode"] != mode:
+                    continue
+                if ccy and r.get("ccy") and r["ccy"] != ccy:
+                    continue
                 targets.append({"instId": inst_id, "algoId": aid})
             if targets:
                 cresp = await self.client.cancel_algo_orders(targets)
@@ -455,67 +600,102 @@ class OMS:
     async def close_position(self, pos: dict) -> bool:
         inst_id = pos["instId"]
         ins = self.data.instrument(inst_id)
-        is_swap = bool(ins and ins["instType"] == "SWAP")
-        side = "sell" if pos["pos"] > 0 else "buy"
-        sz = abs(pos["pos"])  # SWAP: 张数；现货: 币数
-        pos_side = self.account.pos_side_for(side, True) if is_swap else None
-        last_px = self.data.last_price(inst_id)
-        if last_px <= 0:
-            return False
-        direction = 1 - config.PROTECTIVE_PX_PCT if side == "sell" else 1 + config.PROTECTIVE_PX_PCT
-        px = self.data.round_px(inst_id, last_px * direction)
-        notional = None
         try:
-            notional = self.data.calculate_notional(inst_id, sz, px)
-        except ValueError:
-            log.warning("close_position 规格异常: %s", inst_id)
-        if notional is None:
-            notional = round(px * sz, 2)
-        # P1-8：平仓/减仓也必须经过风控检查（reduce_only 放行开仓类限制）；
-        # Kill Switch 紧急平仓同样经此（reduce_only=True 放行，熔断只拦开仓）
-        self.risk.check_pretrade(
-            inst_id=inst_id, side=side, sz=sz, px=px, notional=notional,
-            reduce_only=True, source="close_position", leverage=int(pos.get("lever") or 1),
-        )
-        body: dict = {
-            "instId": inst_id, "tdMode": "isolated" if is_swap else "cash",
-            "side": side, "ordType": "ioc", "px": str(px), "sz": str(sz),
-            "clOrdId": _new_cl_ord_id(),
-        }
-        if is_swap:
-            body["posSide"] = pos_side or "net"
-            if (pos_side or "net") == "net":
-                body["reduceOnly"] = True
-        try:
-            resp = await self.client.place_order(body)
-            s_code = str(resp[0].get("sCode", "")) if resp else "-1"
-        except OkxApiError as e:
+            if not ins:
+                raise RiskBlocked(f"未知标的 {inst_id}")
+            is_swap = ins["instType"] == "SWAP"
+            if pos.get("instType") == "MARGIN" or pos.get("posCcy"):
+                detail = margin_position_details(pos)
+                side = "sell" if detail["side"] == "long" else "buy"
+                size, mode, ccy = detail["sz_base"], detail["td_mode"], detail["ccy"]
+            else:
+                from app.core.trade_intent import contract_value
+                direction = pos.get("posSide")
+                if direction not in ("long", "short"):
+                    direction = "long" if float(pos["pos"]) > 0 else "short"
+                side = "sell" if direction == "long" else "buy"
+                size = abs(float(pos["pos"])) * contract_value(ins)
+                mode = pos.get("mgnMode") or (None if is_swap else "cash")
+                if is_swap and mode not in ("cross", "isolated"):
+                    raise RiskBlocked("合约仓位缺少保证金模式，禁止猜测平仓模式")
+                ccy = None
+            intent = {"inst_id": inst_id, "side": side, "sz_base": size,
+                      "reduce_only": True, "ord_type": "market", "td_mode": mode,
+                      "margin_ccy": ccy, "source": "risk_flatten",
+                      "leverage": int(float(pos.get("lever") or 1))}
+            if is_swap and pos.get("posSide") in ("net", "long", "short"):
+                intent["pos_side"] = pos["posSide"]
+            await self.place_intent(intent)
+        except (RiskBlocked, ValueError, OkxApiError) as e:
             log.error("平仓失败 %s: %s", inst_id, e)
             return False
-        if s_code != "0":
-            log.error("平仓被拒 %s: %s", inst_id, resp)
-            return False
-        now = int(time.time() * 1000)
-        db.execute(
-            "INSERT INTO orders (cl_ord_id, ord_id, inst_id, td_mode, side, pos_side, ord_type, px, sz,"
-            " state, source, venue, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (body["clOrdId"], resp[0].get("ordId", ""), inst_id, body["tdMode"], side,
-             body.get("posSide", ""), "ioc", px, sz, "live", "risk_flatten", "okx", now, now),
-        )
         return True
 
     async def close_all_positions(self) -> int:
         n = 0
-        try:
-            await self.account.refresh()
-        except Exception:
-            pass
+        await self.account.refresh()
+        if getattr(self.account, "positions_stale", False):
+            raise RiskBlocked("交易所持仓刷新失败，不能把未知持仓当成已平仓")
+        errors = []
         for pos in list(self.account.positions):
-            for attempt in range(3):
-                if await self.close_position(pos):
-                    n += 1
-                    break
-                await asyncio.sleep(1.0)
+            if await self.close_position(pos):
+                n += 1
+            else:
+                errors.append(pos.get("instId", "unknown"))
+        # Cash inventory is absent from the positions endpoint. Reconstruct only
+        # this application's cash fills, never liquidate unrelated wallet coins.
+        cash_fills = db.query(
+            "SELECT t.inst_id,t.side,t.sz,t.fee,t.fee_ccy FROM trades t "
+            "JOIN orders o ON o.cl_ord_id=t.cl_ord_id WHERE o.venue='okx' AND o.td_mode='cash' "
+            "ORDER BY t.ts,t.id")
+        owned: dict[str, float] = {}
+        uncertain = set()
+        for fill in cash_fills:
+            inst_id = fill["inst_id"]
+            ins = self.data.instrument(inst_id) or {}
+            if ins.get("instType") != "SPOT":
+                continue
+            base = ins.get("baseCcy") or inst_id.split("-")[0]
+            fee = float(fill.get("fee") or 0)
+            fee_ccy = fill.get("fee_ccy")
+            if fee and not fee_ccy:
+                uncertain.add(inst_id)
+            quantity = float(fill["sz"]) * (1 if fill["side"] == "buy" else -1)
+            if fee_ccy == base:
+                quantity += fee  # OKX negative fee is a debit; positive is a rebate.
+            owned[inst_id] = owned.get(inst_id, 0.0) + quantity
+        summary = getattr(self.account, "summary", {}) or {}
+        balances = {d.get("ccy"): d for d in summary.get("details", [])}
+        for inst_id, amount in owned.items():
+            if amount <= 1e-12:
+                continue
+            try:
+                if summary.get("stale") or "details" not in summary or inst_id in uncertain:
+                    raise RiskBlocked("现金余额或历史手续费币种未确认，不能确定本系统的可售数量")
+                if db.query_one("SELECT id FROM orders WHERE venue='okx' AND inst_id=? AND td_mode='cash' "
+                                "AND side='sell' AND state IN ('pending_submit','live','partially_filled','unknown') LIMIT 1",
+                                (inst_id,)):
+                    raise RiskBlocked("已有待确认现货卖单，禁止重复平仓")
+                ins = self.data.instrument(inst_id)
+                base = ins.get("baseCcy") or inst_id.split("-")[0]
+                balance = balances.get(base, {})
+                held = max(0.0, float(balance.get("cashBal") or 0))
+                available = balance.get("availBal")
+                free = held if available in (None, "") else max(0.0, float(available))
+                amount = min(amount, held, free)
+                if amount <= 1e-12:
+                    if held > 1e-12:
+                        raise RiskBlocked("系统现货仍有余额但可售数量为零，无法完成平仓")
+                    continue
+                await self.place_intent({"inst_id": inst_id, "side": "sell", "sz_base": amount,
+                                         "reduce_only": True, "ord_type": "market", "td_mode": "cash",
+                                         "leverage": 1, "source": "risk_flatten"})
+                n += 1
+            except (RiskBlocked, ValueError, OkxApiError) as e:
+                log.error("系统现金现货平仓失败 %s: %s", inst_id, e)
+                errors.append(f"{inst_id}: {e}")
+        if errors:
+            raise RiskBlocked(f"未能提交平仓：{', '.join(errors)}")
         return n
 
     # ================= 对账（兜底） =================

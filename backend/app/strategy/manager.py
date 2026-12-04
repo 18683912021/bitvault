@@ -9,6 +9,7 @@ import traceback
 
 from app import db
 from app.core import event_bus
+from app.risk.risk_engine import RiskBlocked
 
 log = logging.getLogger("bitvault.strategy")
 
@@ -23,8 +24,14 @@ class InstanceContext:
 
     @property
     def oms(self):
-        if self.mode == "paper" and self.manager.paper_oms:
+        if self.mode == "paper":
+            if self.manager.paper_oms is None:
+                raise RiskBlocked("模拟执行器不可用，不能转入实盘下单")
             return self.manager.paper_oms
+        if self.mode not in ("live", "demo"):
+            raise RiskBlocked("策略交易模式未知，禁止猜测执行器")
+        if self.manager.oms is None:
+            raise RiskBlocked("实盘执行器不可用")
         return self.manager.oms
 
     async def submit_order(self, intent: dict) -> dict:
@@ -149,8 +156,9 @@ class StrategyManager:
             raise ValueError("当前连接的是实盘 Key，无法启动模拟实例")
         if row["mode"] == "paper" and not self.paper_oms:
             raise ValueError("本地模拟引擎未就绪")
-        if self.risk.state.get("halted"):
-            raise ValueError(f"风控熔断中，禁止启动策略：{self.risk.state.get('halt_reason')}")
+        venue = "paper" if row["mode"] == "paper" else "okx"
+        if self.risk.is_halted(venue):
+            raise ValueError(f"风控熔断中，禁止启动策略：{self.risk.halt_reason(venue)}")
         if instance_id in self.runtimes:
             raise ValueError("实例已在运行时表中")
 
@@ -204,7 +212,8 @@ class StrategyManager:
             except Exception as e:
                 log.warning("on_stop 异常: %s", e)
             # P0-2：撤单必须经实例的 executor 路由（paper→PaperEngine / okx→OMS），禁止直连 OMS
-            ctx = InstanceContext(self, instance_id, rt.get("mode") or self._mode_of(row) or "paper")
+            mode = getattr(rt.get("ctx"), "mode", None) or rt.get("mode") or row["mode"]
+            ctx = InstanceContext(self, instance_id, mode)
             try:
                 await ctx.oms.cancel_instance_orders(instance_id)
             except Exception as e:
@@ -232,8 +241,11 @@ class StrategyManager:
         rt = self.runtimes.get(instance_id)
         if not rt:
             raise ValueError("实例未在运行")
-        rt["paused"] = False
         st = db.query_one("SELECT mode FROM strategy_instances WHERE id=?", (instance_id,))
+        venue = "paper" if st["mode"] == "paper" else "okx"
+        if self.risk.is_halted(venue):
+            raise ValueError(f"风控熔断中，禁止恢复策略：{self.risk.halt_reason(venue)}")
+        rt["paused"] = False
         status = {"live": "running_live", "demo": "running_demo"}.get(st["mode"], "running_paper")
         db.execute("UPDATE strategy_instances SET status=? WHERE id=?", (status, instance_id))
         self.instance_log(instance_id, "已恢复")
@@ -241,7 +253,7 @@ class StrategyManager:
     async def close_instance_position(self, instance_id: int) -> bool:
         """平掉实例记录的持仓（按策略状态中记录的方向与数量）。"""
         rt = self.runtimes.get(instance_id)
-        st = db.query_one("SELECT state_json FROM strategy_instances WHERE id=?", (instance_id,))
+        st = db.query_one("SELECT state_json, mode FROM strategy_instances WHERE id=?", (instance_id,))
         state = json.loads(st["state_json"] or "{}") if st else {}
         pos_side = state.get("pos_side")
         open_sz = float(state.get("open_sz") or 0)
@@ -255,8 +267,9 @@ class StrategyManager:
                 "ord_type": "market", "sz_base": open_sz, "reduce_only": True,
                 "instance_id": instance_id, "source": f"strategy:{instance_id}:close",
             }
-            ctx = InstanceContext(self, instance_id,
-                                   rt.get("mode") if rt else self._mode_of_row(st or {}) or "paper")
+            mode = (getattr((rt or {}).get("ctx"), "mode", None) or
+                    (rt or {}).get("mode") or (st or {}).get("mode"))
+            ctx = InstanceContext(self, instance_id, mode)
             await ctx.oms.place_intent(intent)
             self.instance_log(instance_id, f"实例平仓下单 {pos_side} {open_sz}")
             state.update({"pos_side": None, "open_sz": 0.0, "sl_px": None})
@@ -268,8 +281,13 @@ class StrategyManager:
             return False
 
     # ---------- 风控联动 ----------
-    async def halt_all(self, reason: str) -> None:
+    async def halt_all(self, reason: str, venue: str | None = None) -> None:
         for iid in list(self.runtimes.keys()):
+            rt = self.runtimes[iid]
+            ctx = rt.get("ctx")
+            mode = getattr(ctx, "mode", None) or rt.get("mode") or self._mode_of(iid)
+            if venue is not None and ("paper" if mode == "paper" else "okx") != venue:
+                continue
             try:
                 rt = self.runtimes.pop(iid)
                 await rt["strategy"].on_stop()
