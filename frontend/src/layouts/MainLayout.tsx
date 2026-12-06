@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import { Outlet, useLocation, useNavigate } from 'react-router-dom';
-import { Layout, Menu, Badge, Space, Typography, theme } from 'antd';
+import { Layout, Menu, Badge, Space, Typography, Button, theme } from 'antd';
 import {
   DashboardOutlined, WalletOutlined,
   UnorderedListOutlined, SafetyCertificateOutlined,
@@ -12,8 +12,10 @@ import { useIsMobile } from '../useIsMobile';
 import MobileLayout from '../mobile/MobileLayout';
 import { useAppStore } from '../store/useAppStore';
 import { useBitVaultWS } from '../ws/useBitVaultWS';
-import { getStatus, getNotifications } from '../api/endpoints';
-import { getApiToken, useApiToken } from '../api/client';
+import { getStatus, getNotifications, getTicker } from '../api/endpoints';
+import { useBrowserSession, useSessionSync } from '../api/session';
+import BrowserAccess from '../components/BrowserAccess';
+import { useMarketStore } from '../store/useMarketStore';
 import { fmtTime } from '../utils/format';
 
 const { Header, Sider, Content } = Layout;
@@ -39,8 +41,27 @@ export default function MainLayout() {
   const setInstId = useAppStore((s) => s.setInstId);
   const setNotifications = useAppStore((s) => s.setNotifications);
   const isMobile = useIsMobile();
-  const apiToken = useApiToken();
-  useBitVaultWS(apiToken);
+  useSessionSync();
+  const role = useBrowserSession(s => s.role);
+  const canOperate = role === 'operator';
+  const instId = useAppStore(s => s.instId);
+  const venue = useAppStore(s => s.venue);
+  useBitVaultWS(canOperate);
+
+  useEffect(() => {
+    if (wsConnected) return;
+    let active = true;
+    let timer: number;
+    const poll = async () => {
+      try {
+        const tick = await getTicker(instId);
+        if (active && tick.instId === instId) useMarketStore.getState().upsertTicker(tick);
+      } catch { /* 下一次刷新重试 */ }
+      if (active) timer = window.setTimeout(poll, 5000);
+    };
+    poll();
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [instId, wsConnected]);
 
   // 初始拉一次状态 + 通知（WS 连接后会增量更新）
   // 注意：必须放在移动端分支之前执行——H5 依赖这里同步 hasKey/venue/inst_id，
@@ -62,7 +83,7 @@ export default function MainLayout() {
   }, [setEnv, setHasKey, setRisk, setVenue, setInstId]);
 
   useEffect(() => {
-    if (!apiToken) {
+    if (!canOperate) {
       setNotifications([]);
       return;
     }
@@ -70,19 +91,22 @@ export default function MainLayout() {
     const poll = async () => {
       try {
         const ns = await getNotifications(50);
-        if (active && getApiToken() === apiToken) setNotifications(ns);
+        if (active && useBrowserSession.getState().role === 'operator') setNotifications(ns);
       } catch { /* 表单负责恢复失效令牌 */ }
     };
     poll();
     const t = window.setInterval(poll, 10000);
     return () => { active = false; window.clearInterval(t); };
-  }, [apiToken, setNotifications]);
+  }, [canOperate, setNotifications]);
 
   // 移动端（H5）：独立信息架构与交互层（顶部驾驶条 + 底部 TabBar），PC 布局不受影响。
   if (isMobile) {
-    return <MobileLayout hasToken={!!apiToken} />;
+    return <MobileLayout canOperate={canOperate} />;
   }
 
+  const publicPage = ['/', '/market'].includes(loc.pathname);
+  const paperPage = venue === 'paper' && role === 'paper_read' && ['/orders', '/account'].includes(loc.pathname);
+  const showPage = publicPage || canOperate || paperPage;
   // 顶部保持中性简洁：自动驾驶跟随系统级模式（顶栏 Switch + 彩色徽章 + 模式切换）
 
   return (
@@ -142,11 +166,12 @@ export default function MainLayout() {
               {wsConnected ? (
                 <><WifiOutlined /> 已连接</>
               ) : (
-                <><DisconnectOutlined /> {apiToken ? '连接中…' : '公开浏览'}</>
+                <><DisconnectOutlined /> {canOperate ? '连接中…' : role === 'paper_read' ? '模拟盘只读' : '公开浏览'}</>
               )}
             </Typography.Text>
           </Space>
           <Space size="middle">
+            {canOperate ? <>
             <HeaderControl />
             <Badge
               count={unread}
@@ -160,10 +185,11 @@ export default function MainLayout() {
               />
             </Badge>
             <KillSwitch />
+            </> : <Button onClick={() => nav('/settings')}>{role === 'paper_read' ? '登录设置' : '登录账户'}</Button>}
           </Space>
         </Header>
         <Content style={{ margin: 16, padding: 16, background: token.colorBgContainer, borderRadius: 8, minHeight: 'auto' }}>
-          <Outlet />
+          {showPage ? <Outlet key={role} /> : <BrowserAccess />}
         </Content>
         <Layout.Footer style={{ textAlign: 'center', color: '#999', fontSize: 12 }}>
           BitVault · BTC 量化交易操作系统 · {fmtTime(Date.now())}

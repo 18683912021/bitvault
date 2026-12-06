@@ -4,6 +4,7 @@ import {
   Radio, Button, Form, Slider, Modal, Divider, Empty, Tooltip,
 } from 'antd';
 import { ReloadOutlined } from '@ant-design/icons';
+import { useBrowserSession } from '../api/session';
 import LightweightChart from '../components/LightweightChart';
 import ConfirmSlider from '../components/ConfirmSlider';
 import InstrumentSelect from '../components/InstrumentSelect';
@@ -15,6 +16,7 @@ import { PERIODS, fmtPx, fmtTimeShort, pnlColor } from '../utils/format';
 import type { Candle } from '../api/types';
 
 export default function Market() {
+  const canOperate = useBrowserSession(s => s.role === 'operator');
   const env = useAppStore((s) => s.env);
   const hasKey = useAppStore((s) => s.hasKey);
   const sysInst = useAppStore((s) => s.instId);
@@ -196,7 +198,7 @@ export default function Market() {
         </Col>
       </Row>
 
-      <Row gutter={16} style={{ marginTop: 16 }}>
+      {canOperate && <Row gutter={16} style={{ marginTop: 16 }}>
         <Col xs={24} lg={12}>
           <Card size="small" title="手动下单" styles={{ body: { padding: 16 } }}>
             <Form
@@ -311,7 +313,7 @@ export default function Market() {
             )}
           </Card>
         </Col>
-      </Row>
+      </Row>}
     </div>
   );
 }

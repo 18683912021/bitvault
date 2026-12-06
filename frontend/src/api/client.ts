@@ -1,65 +1,9 @@
 import { message } from 'antd';
-import { useSyncExternalStore } from 'react';
+import { canRequest, sessionExpired, useBrowserSession } from './session';
 
 // 统一 fetch 封装：base = /api，错误 → antd message.error，含中文释义。
 // 注：使用静态 message API（antD 5）。main.tsx 已用 App 包裹，但 client 在 React 树外，
 // 此处仅用于错误提示，主题差异可忽略。
-const TOKEN_KEY = 'bv_api_token';
-const TOKEN_CHANGED = 'bitvault:token-changed';
-let rejectedToken = '';
-
-declare global {
-  interface Window { __BV_TOKEN__?: string }
-}
-
-// 构建期注入（VITE_BV_API_TOKEN，前端注入模式）：打开网页自动携带，零手动配置。
-// 手动粘贴（Settings 页，localStorage）仍作为覆盖项。
-const BUILTIN_TOKEN =
-  (typeof import.meta !== 'undefined' && (import.meta.env?.VITE_BV_API_TOKEN as string | undefined)) ||
-  (typeof window !== 'undefined' ? window.__BV_TOKEN__ || '' : '') ||
-  '';
-
-export function getApiToken(): string {
-  const token = localStorage.getItem(TOKEN_KEY) || BUILTIN_TOKEN;
-  return token === rejectedToken ? '' : token;
-}
-export function tokenSource(): 'builtin' | 'manual' | 'none' {
-  if (localStorage.getItem(TOKEN_KEY)) return 'manual';
-  return BUILTIN_TOKEN ? 'builtin' : 'none';
-}
-export function setApiToken(t: string) {
-  if (t) localStorage.setItem(TOKEN_KEY, t.trim());
-  else localStorage.removeItem(TOKEN_KEY);
-  rejectedToken = '';
-  window.dispatchEvent(new Event(TOKEN_CHANGED));
-}
-
-export function rejectApiToken(token: string) {
-  if (token && token === getApiToken()) {
-    rejectedToken = token;
-    window.dispatchEvent(new Event(TOKEN_CHANGED));
-  }
-}
-
-function subscribeToken(listener: () => void) {
-  const onStorage = (event: StorageEvent) => {
-    if (event.key === TOKEN_KEY || event.key === null) {
-      rejectedToken = '';
-      listener();
-    }
-  };
-  window.addEventListener(TOKEN_CHANGED, listener);
-  window.addEventListener('storage', onStorage);
-  return () => {
-    window.removeEventListener(TOKEN_CHANGED, listener);
-    window.removeEventListener('storage', onStorage);
-  };
-}
-
-export function useApiToken() {
-  return useSyncExternalStore(subscribeToken, getApiToken);
-}
-
 export function setAntdApp(_app: unknown) {
   /* 保留入口，静态 message 无需注入 */
 }
@@ -106,10 +50,11 @@ async function request<T>(method: string, path: string, opts?: {
     }
     url += '?' + usp.toString();
   }
-  const init: RequestInit = { method, headers: {} as Record<string, string> };
-  // P0-1：统一携带 Bearer Token（未配置由后端 401 提示）
-  const token = getApiToken();
-  if (token) (init.headers as Record<string, string>)['Authorization'] = 'Bearer ' + token;
+  if (!canRequest(method, path, query?.venue)) {
+    throw new ApiError(403, '请使用有权限的浏览器登录');
+  }
+  const role = useBrowserSession.getState().role;
+  const init: RequestInit = { method, credentials: 'same-origin', headers: { 'X-BitVault-Browser': '1' } };
   // 高风险写操作需要 confirm=true（后端 middleware 校验；前端已有人工确认弹窗）
   if (method !== 'GET' && body !== undefined && typeof body === 'object' && !Array.isArray(body)) {
     init.headers = { 'Content-Type': 'application/json', ...init.headers };
@@ -132,10 +77,9 @@ async function request<T>(method: string, path: string, opts?: {
       const detail =
         (data && (data.detail ?? data.error ?? data.msg)) ||
         `HTTP ${resp.status}`;
-      if (resp.status === 401 && token &&
-          (detail === '访问令牌无效' || String(detail).includes('服务端未配置 BV_API_TOKEN'))) {
-        rejectApiToken(token);
-        throw new ApiError(401, detail);
+      if (resp.status === 401 && (role === 'operator' || role === 'paper_read')) {
+        if (role === useBrowserSession.getState().role) sessionExpired();
+        throw new ApiError(401, '登录已过期，请重新登录');
       }
       // 若 detail 形如 "交易所拒绝下单 [code] msg"，提取 code 给中文释义
       const m = /\[(\w+)\]/.exec(String(detail));
@@ -147,6 +91,7 @@ async function request<T>(method: string, path: string, opts?: {
       }
       throw new ApiError(resp.status, String(detail));
     }
+    if (!canRequest(method, path, query?.venue)) throw new ApiError(403, '浏览器登录状态已变化');
     return data as T;
   } catch (e) {
     if (e instanceof ApiError) throw e;

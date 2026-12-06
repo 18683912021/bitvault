@@ -9,11 +9,11 @@ import { getStatus, getPaperAccount, resetPaperAccount,
   type ApiKeyRow, type ApiKeyIn } from '../api/endpoints';
 import { fmtTime } from '../utils/format';
 import type { PaperAccount } from '../api/types';
-import AccessTokenSetting from '../components/AccessTokenSetting';
-import { useApiToken } from '../api/client';
+import BrowserAccess from '../components/BrowserAccess';
+import { useBrowserSession } from '../api/session';
 
 export default function Settings() {
-  const apiToken = useApiToken();
+  const canOperate = useBrowserSession(s => s.role === 'operator');
   const setEnv = useAppStore((s) => s.setEnv);
   const setHasKey = useAppStore((s) => s.setHasKey);
   const setRisk = useAppStore((s) => s.setRisk);
@@ -52,12 +52,12 @@ export default function Settings() {
 
   useEffect(() => {
     refresh();
-    if (!apiToken) return;
+    if (!canOperate) return;
     loadPaper();
     loadKeys();
     const t = setInterval(loadPaper, 5000);
     return () => clearInterval(t);
-  }, [apiToken, refresh, loadPaper, loadKeys]);
+  }, [canOperate, refresh, loadPaper, loadKeys]);
 
   const buildForm = (): ApiKeyIn | null => {
     if (!kName.trim()) { message.warning('请填写名称'); return null; }
@@ -113,10 +113,10 @@ export default function Settings() {
     });
   };
 
-  if (!apiToken) return <AccessTokenSetting />;
+  if (!canOperate) return <BrowserAccess />;
   return (
     <div>
-      <AccessTokenSetting />
+      <BrowserAccess />
       {/* OKX API Key 管理（自行填写，无预置） */}
       <Card size="small" title={<><KeyOutlined /> OKX API Key 管理</>} style={{ marginBottom: 16 }}
         extra={<Button size="small" icon={<ReloadOutlined />} onClick={loadKeys}>刷新</Button>}>

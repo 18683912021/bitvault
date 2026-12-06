@@ -8,6 +8,7 @@ import { useAppStore } from '../store/useAppStore';
 import { getOrders, getTrades, cancelOrder } from '../api/endpoints';
 import { fmtPx, fmtTime, pnlColor } from '../utils/format';
 import type { Order, OrderState } from '../api/types';
+import { useBrowserSession } from '../api/session';
 import RoundTripTable from '../components/RoundTripTable';
 
 const STATE_TAG: Record<OrderState, string> = {
@@ -20,6 +21,7 @@ const STATE_TXT: Record<OrderState, string> = {
 };
 
 export default function Orders() {
+  const canOperate = useBrowserSession(s => s.role === 'operator');
   const orders = useOrderStore((s) => s.orders);
   const setOrders = useOrderStore((s) => s.setOrders);
   const trades = useOrderStore((s) => s.trades);
@@ -37,6 +39,8 @@ export default function Orders() {
       ]);
       setOrders(o);
       setTrades(t);
+    } catch {
+      // The API client reports service errors and the layout handles expired sessions.
     } finally {
       setLoading(false);
     }
@@ -77,8 +81,8 @@ export default function Orders() {
                 { title: '状态', dataIndex: 'state', width: 80, render: (s: OrderState) => <Tag color={STATE_TAG[s]}>{STATE_TXT[s]}</Tag> },
                 { title: '来源', dataIndex: 'source', width: 90, render: (s: string) => s?.startsWith('strategy') ? `策略${s}` : '手动' },
                 { title: '操作', width: 90, render: (_: any, o: Order) => (
-                  <Popconfirm title="撤销该订单？" onConfirm={() => cancelOrder(o.cl_ord_id).then(refresh)}>
-                    <Button size="small" type="link" danger icon={<CloseCircleOutlined />}>撤单</Button>
+                  <Popconfirm disabled={!canOperate} title="撤销该订单？" onConfirm={() => cancelOrder(o.cl_ord_id).then(refresh)}>
+                    <Button disabled={!canOperate} size="small" type="link" danger icon={<CloseCircleOutlined />}>撤单</Button>
                   </Popconfirm>
                 ) },
               ]}

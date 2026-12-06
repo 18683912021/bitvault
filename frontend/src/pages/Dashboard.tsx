@@ -6,6 +6,8 @@ import { ArrowUpOutlined, ArrowDownOutlined } from '@ant-design/icons';
 import { useNavigate } from 'react-router-dom';
 import AutopilotCard from '../components/AutopilotCard';
 import ForecastCard from '../components/ForecastCard';
+import { useBrowserSession } from '../api/session';
+import BrowserAccess from '../components/BrowserAccess';
 import DecisionFeed from '../components/DecisionFeed';
 import { useAppStore } from '../store/useAppStore';
 import { useMarketStore } from '../store/useMarketStore';
@@ -17,6 +19,7 @@ import type { PaperAccount } from '../api/types';
 
 export default function Dashboard() {
   const nav = useNavigate();
+  const role = useBrowserSession(s => s.role);
   const venue = useAppStore((s) => s.venue);
   const instId = useAppStore((s) => s.instId);
   const risk = useAppStore((s) => s.risk);
@@ -28,13 +31,15 @@ export default function Dashboard() {
   const setTrades = useOrderStore((s) => s.setTrades);
   const [paper, setPaper] = useState<PaperAccount | null>(null);
 
+  const canRead = role === 'operator' || (role === 'paper_read' && venue === 'paper');
   useEffect(() => {
+    if (!canRead) return;
     getTrades(20, venue).then(setTrades).catch(() => {});
     if (venue === 'paper') {
       getPaperAccount().then(setPaper).catch(() => {});
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [venue]);
+  }, [venue, canRead]);
 
   const isPaper = venue === 'paper';
   const equity = isPaper ? (paper?.equity ?? 0) : (summary?.totalEq ?? 0);
@@ -72,6 +77,7 @@ export default function Dashboard() {
         />
       )}
 
+      {canRead ? <>
       <Row gutter={16}>
         <Col xs={12} md={6}>
           <Card size="small">
@@ -144,7 +150,7 @@ export default function Dashboard() {
         </Col>
       </Row>
 
-      <Row gutter={16} style={{ marginTop: 16 }}>
+      {role === 'operator' && <Row gutter={16} style={{ marginTop: 16 }}>
         <Col xs={24}>
           <Card size="small" title="最近通知" extra={<Button size="small" type="link" onClick={() => nav('/notifications')}>全部</Button>}>
             {notifications.length === 0 ? (
@@ -166,7 +172,8 @@ export default function Dashboard() {
             )}
           </Card>
         </Col>
-      </Row>
+      </Row>}
+      </> : <BrowserAccess />}
     </div>
   );
 }

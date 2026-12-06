@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import type { WsMessage, WsSnapshot } from '../api/types';
-import { rejectApiToken } from '../api/client';
+import { sessionExpired, useBrowserSession } from '../api/session';
 import { useAppStore } from '../store/useAppStore';
 import { useMarketStore } from '../store/useMarketStore';
 import { useAccountStore } from '../store/useAccountStore';
@@ -8,9 +8,9 @@ import { useOrderStore } from '../store/useOrderStore';
 import { useStrategyStore } from '../store/useStrategyStore';
 
 // 单条 /ws 连接：连接即收 snapshot，随后按 topic 分发到各 store；断线指数退避重连。
-export function useBitVaultWS(token: string) {
+export function useBitVaultWS(enabled: boolean) {
   useEffect(() => {
-    if (!token) return;
+    if (!enabled) return;
     let stopped = false;
     let delay = 1000;
     let retry: number | undefined;
@@ -18,7 +18,7 @@ export function useBitVaultWS(token: string) {
     const connect = () => {
       if (stopped) return;
       const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-      const ws = new WebSocket(`${proto}://${location.host}/ws?token=${encodeURIComponent(token)}`);
+      const ws = new WebSocket(`${proto}://${location.host}/ws`);
       socket = ws;
 
       ws.onopen = () => {
@@ -28,7 +28,7 @@ export function useBitVaultWS(token: string) {
       };
 
       ws.onmessage = (ev) => {
-        if (stopped) return;
+        if (stopped || useBrowserSession.getState().role !== 'operator') return;
         try {
           const msg: WsMessage = JSON.parse(ev.data);
           route(msg);
@@ -41,7 +41,7 @@ export function useBitVaultWS(token: string) {
         if (stopped) return;
         useAppStore.getState().setWsConnected(false);
         if (ev.code === 4001) {
-          rejectApiToken(token);
+          sessionExpired();
           return;
         }
         retry = window.setTimeout(connect, delay);
@@ -59,7 +59,7 @@ export function useBitVaultWS(token: string) {
       socket.close();
       useAppStore.getState().setWsConnected(false);
     };
-  }, [token]);
+  }, [enabled]);
 }
 
 function route(msg: WsMessage) {

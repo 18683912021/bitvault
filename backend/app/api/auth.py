@@ -15,6 +15,7 @@ from fastapi import Request, Response
 from starlette.responses import JSONResponse
 
 from app import config
+from app.api.browser_sessions import browser_write, paper_read_allowed, session_for
 
 log = logging.getLogger("bitvault.auth")
 
@@ -58,11 +59,19 @@ def _check_token(request: Request) -> Response | None:
         # fail-closed：未配置令牌时拒绝一切非公开请求，防止"默认放行"
         return JSONResponse(status_code=401,
                             content={"detail": "服务端未配置 BV_API_TOKEN，交易接口已禁用（只读接口可用，请配置后再试）"})
-    if not auth.startswith("Bearer "):
-        return JSONResponse(status_code=401, content={"detail": "缺少 Bearer Token"})
-    token = auth.split(" ", 1)[1].strip()
-    if not token or not hmac.compare_digest(token, expected):
+    if auth:
+        if auth.startswith("Bearer ") and hmac.compare_digest(auth[7:].strip().encode(), expected.encode()):
+            return None
         return JSONResponse(status_code=401, content={"detail": "访问令牌无效"})
+    session = session_for(request)
+    if not session or session["role"] == "pending":
+        return JSONResponse(status_code=401, content={"detail": "请先登录 BitVault"})
+    if session["role"] == "paper_read" and paper_read_allowed(request):
+        return None
+    if session["role"] != "operator":
+        return JSONResponse(status_code=403, content={"detail": "此登录仅可查看模拟盘"})
+    if request.method not in ("GET", "HEAD") and not browser_write(request):
+        return JSONResponse(status_code=403, content={"detail": "请从本站发起操作"})
     return None
 
 
@@ -84,7 +93,10 @@ async def check_confirm(request: Request) -> Response | None:
 async def auth_middleware(request: Request, call_next):
     if request.url.path.startswith("/api"):
         method = request.method
-        res = _check_token(request) if not is_public_get(request.url.path, method) else None
+        browser_entry = (method, request.url.path) in {
+            ("GET", "/api/browser/session"), ("POST", "/api/browser/pair"),
+            ("POST", "/api/browser/logout")}
+        res = None if browser_entry or is_public_get(request.url.path, method) else _check_token(request)
         if res is None and method in ("POST", "PUT", "PATCH", "DELETE"):
             risk = any(request.url.path.startswith(p) for p in HIGH_RISK_PATHS)
             if risk and request.url.path.startswith("/api/"):

@@ -8,7 +8,7 @@ import { MCard, MCardTitle, MSheet, MDialog, SideTag, PnLText, fmtBig, toast } f
 import { humanizeReason, fmtClockShort } from '../utils/format';
 import type { Instrument } from '../api/types';
 
-export default function MobileInstruments({ hasToken }: { hasToken: boolean }) {
+export default function MobileInstruments({ canOperate }: { canOperate: boolean }) {
   const sysInst = useAppStore((s) => s.instId);
   const setInstId = useAppStore((s) => s.setInstId);
   const setAutopilotOn = useAppStore((s) => s.setAutopilotOn);
@@ -118,7 +118,7 @@ export default function MobileInstruments({ hasToken }: { hasToken: boolean }) {
             </div>
           </div>
           <button
-            disabled={!hasToken || busy}
+            disabled={!canOperate || busy}
             onClick={() => setPickerOpen(true)}
             className="px-4 h-10 rounded-xl text-[13px] font-bold text-white bg-gradient-to-r from-[#3b82f6] to-[#8b5cf6] shadow-[0_0_16px_rgba(59,130,246,0.35)] active:opacity-80 disabled:opacity-50"
           >
@@ -145,7 +145,7 @@ export default function MobileInstruments({ hasToken }: { hasToken: boolean }) {
                   <SideTag side={p.side} /> {metaP.label}
                 </span>
                 <button
-                  disabled={!hasToken}
+                  disabled={!canOperate}
                   className="text-[12px] text-[#ff9eaa] border border-[#ff4d67]/40 rounded-lg px-2.5 py-1"
                   onClick={() => setCloseInst(p.inst_id)}
                 >

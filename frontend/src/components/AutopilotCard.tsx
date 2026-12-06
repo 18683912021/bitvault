@@ -9,6 +9,7 @@ import { useAppStore } from '../store/useAppStore';
 import { getBrainStatus, updateBrainConfig } from '../api/endpoints';
 import { fmtPx, fmtTime } from '../utils/format';
 import { tradingProductLabel } from '../utils/tradingProduct';
+import { useBrowserSession } from '../api/session';
 import { metaFromId } from './InstrumentSelect';
 import type { BrainStatus } from '../api/types';
 import PaperCostNotice from './PaperCostNotice';
@@ -25,6 +26,7 @@ const REGIME_TXT: Record<string, { label: string; color: string }> = {
 };
 
 export default function AutopilotCard() {
+  const canOperate = useBrowserSession(s => s.role === 'operator');
   const venue = useAppStore((s) => s.venue);
   const [st, setSt] = useState<BrainStatus | null>(null);
   const [switching, setSwitching] = useState(false);
@@ -123,7 +125,7 @@ export default function AutopilotCard() {
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>驾驶模式</Typography.Text>
           <Segmented
             size="small"
-            disabled={switching}
+            disabled={!canOperate || switching}
             value={mode}
             onChange={(v) => switchMode(v as 'normal' | 'sprint')}
             options={[

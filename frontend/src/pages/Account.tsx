@@ -8,6 +8,7 @@ import { ReloadOutlined } from '@ant-design/icons';
 import { useNavigate } from 'react-router-dom';
 import RoundTripTable from '../components/RoundTripTable';
 import PaperCostNotice from '../components/PaperCostNotice';
+import { useBrowserSession } from '../api/session';
 import PaperForwardCheck from '../components/PaperForwardCheck';
 import { useAppStore } from '../store/useAppStore';
 import { useAccountStore } from '../store/useAccountStore';
@@ -25,6 +26,7 @@ interface PosRow {
 }
 
 export default function Account() {
+  const canOperate = useBrowserSession(s => s.role === 'operator');
   const { message } = App.useApp();
   const venue = useAppStore((s) => s.venue);
   const hasKey = useAppStore((s) => s.hasKey);
@@ -45,6 +47,8 @@ export default function Account() {
         const s = await getAccountSummary();
         setAccount(s);
       }
+    } catch {
+      // Session expiry returns this page to the shared sign-in view.
     } finally {
       setLoading(false);
     }
@@ -112,7 +116,7 @@ export default function Account() {
         </Typography.Text>
         <Space>
           <Button icon={<ReloadOutlined />} loading={loading} onClick={refresh}>刷新</Button>
-          {isPaper && (
+          {isPaper && canOperate && (
             <Popconfirm
               title="重置模拟盘？"
               description="清空持仓/订单/成交/闭环记录/决策历史，资金恢复初始值，节流计数归零。不影响实盘账户。"

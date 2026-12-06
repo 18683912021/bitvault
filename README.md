@@ -117,7 +117,9 @@ OKX API Key **不在环境变量或仓库中**：登录后在 设置 页面配�
 
 常用端点：`/health` `/status` `/instrument` `/venue` `/market/*` `/account/*` `/paper/*` `/brain/*` `/order/*` `/strategies/*` `/backtest/*` `/risk/*` `/roundtrips` `/audit-logs`。
 
-- 所有写方法（POST/PUT/DELETE）必须携带 `Authorization: Bearer <BV_API_TOKEN>`
+- PC 和 H5 使用同一个浏览器会话。新浏览器点击「登录此浏览器」，在已登录的管理设备「设置 → 授权其他浏览器」确认编号。默认权限是模拟盘只读，交易和账户管理需要显式选择管理权限。已有浏览器保存的有效令牌会自动换成会话并从本机存储移除。
+- 第一台设备可由服务器所有者在运行服务的 `backend` 目录执行 `.venv/bin/python -m app.api.browser_sessions 编号 --role operator` 确认。省略 `--role` 会授予模拟盘只读权限。编号有效期五分钟，会话有效期七天，可在设置退出。
+- 脚本继续使用 `Authorization: Bearer <BV_API_TOKEN>`。浏览器会话通过 HTTPS 的 HttpOnly Cookie 传输，写请求校验同源。私有 WebSocket 只接受管理权限。
 - 无令牌时白名单：`health/status/instrument/venue/…/market 公开只读`
 - 前端高风险下单操作要求 `confirm: true` 字段，后端二次校验
 - 模拟盘账户页和手机「我的」可查看上线后费后对账。接口 `GET /api/paper/forward-validation` 按空仓切换点后的完整轮次累计毛盈亏和双边成交费，每次清仓会把现金核对结果写入 `paper_forward_pnl` 审计记录。重置模拟账户会结束该次核对。
@@ -129,7 +131,7 @@ OKX API Key **不在环境变量或仓库中**：登录后在 设置 页面配�
 1. 后端只监听本机 `127.0.0.1:8000`，对外访问必须走反向代理 + HTTPS
 2. 环境变量走 `backend/.env`（gitignore，不入库）
 3. `backend/data/`（bitvault.db + secret.key）不入库，升级代码不会覆盖，**务必定期备份**
-4. 公开部署前端时将构建环境的 `VITE_BV_API_TOKEN` 设为空，服务访问令牌由使用者在本机「系统设置」或手机「我的」中填写。
+4. 网页构建和浏览器登录均无需配置服务端令牌。将 `BV_API_TOKEN` 保存在后端服务环境中。
 
 ## 安全与合规
 

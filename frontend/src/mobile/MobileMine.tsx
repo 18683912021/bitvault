@@ -4,14 +4,15 @@ import { useNavigate } from 'react-router-dom';
 import { useAppStore } from '../store/useAppStore';
 import { getBrainStatus, updateBrainConfig, resetPaperAccount, getStatus, killSwitch } from '../api/endpoints';
 import { usePaperAccount } from './usePaperAccount';
+import { useBrowserSession } from '../api/session';
 import { metaFromId } from '../components/InstrumentSelect';
 import { MCard, MCardTitle, MButton, MDialog, PnLText, toast } from './shared';
 import { tradingProductLabel } from '../utils/tradingProduct';
 import PaperCostNotice from '../components/PaperCostNotice';
-import AccessTokenSetting from '../components/AccessTokenSetting';
+import BrowserAccess from '../components/BrowserAccess';
 import PaperForwardCheck from '../components/PaperForwardCheck';
 
-export default function MobileMine({ hasToken }: { hasToken: boolean }) {
+export default function MobileMine({ canOperate }: { canOperate: boolean }) {
   const nav = useNavigate();
   const venue = useAppStore((s) => s.venue);
   const instId = useAppStore((s) => s.instId);
@@ -19,7 +20,8 @@ export default function MobileMine({ hasToken }: { hasToken: boolean }) {
   const wsConnected = useAppStore((s) => s.wsConnected);
   const [brain, setBrain] = useState<any>(null);
   const [sys, setSys] = useState<any>(null);
-  const [paper, setPaper] = usePaperAccount(hasToken && venue === 'paper', 5000);
+  const canRead = useBrowserSession(s => s.role === 'operator' || s.role === 'paper_read');
+  const [paper, setPaper] = usePaperAccount(canRead && venue === 'paper', 5000);
   const [resetOpen, setResetOpen] = useState(false);
   const [killOpen, setKillOpen] = useState(false);
   const [modeConfirm, setModeConfirm] = useState<'normal' | 'sprint' | null>(null);
@@ -84,6 +86,8 @@ export default function MobileMine({ hasToken }: { hasToken: boolean }) {
   };
 
   const entries = [
+    { to: '/orders', label: '订单与成交', desc: '挂单、历史订单和费后盈亏' },
+    { to: '/account', label: '账户资产', desc: '账户权益和持仓明细' },
     { to: '/risk', label: '风控中心', desc: '熔断状态 / 规则配置（建议 PC 操作）' },
     { to: '/strategies', label: '策略实例', desc: '回测与实例管理（建议 PC 操作）' },
     { to: '/backtest', label: '回测中心', desc: '历史回测（建议 PC 操作）' },
@@ -92,7 +96,7 @@ export default function MobileMine({ hasToken }: { hasToken: boolean }) {
 
   return (
     <div className="space-y-3.5 p-3.5">
-      <AccessTokenSetting />
+      <BrowserAccess />
       {/* 账户卡 */}
       <MCard glow>
         <MCardTitle title={venue === 'paper' ? '模拟盘账户' : 'OKX 实盘账户'} extra={
@@ -114,11 +118,11 @@ export default function MobileMine({ hasToken }: { hasToken: boolean }) {
             <div className="text-[18px] font-bold tabular-nums">{paper.positions.length}<span className="text-[11px] text-white/58">个</span></div>
           </div>
         </div> : <span className="text-[13px] text-white/55">
-          {!hasToken ? '配置访问令牌后可查看账户资产' : venue === 'paper' ? '正在读取模拟账户…' : '实盘资产请在电脑端查看'}
+          {!canRead ? '登录后可查看账户资产' : venue === 'paper' ? '正在读取模拟账户…' : '实盘资产请在电脑端查看'}
         </span>}
       </MCard>
 
-      {hasToken && venue === 'paper' && <PaperForwardCheck />}
+      {canRead && venue === 'paper' && <PaperForwardCheck />}
 
       {/* 驾驶模式 */}
       <MCard>
@@ -127,7 +131,7 @@ export default function MobileMine({ hasToken }: { hasToken: boolean }) {
         } />
         <div className="grid grid-cols-2 gap-3">
           <ModeBtn
-            disabled={!hasToken || busy}
+            disabled={!canOperate || busy}
             active={brain?.mode !== 'sprint'}
             title="稳健"
             lev={`${Math.min(2, brain?.leverage_cap ?? 2)}x`}
@@ -135,7 +139,7 @@ export default function MobileMine({ hasToken }: { hasToken: boolean }) {
             onClick={() => setModeConfirm('normal')}
           />
           <ModeBtn
-            disabled={!hasToken || busy}
+            disabled={!canOperate || busy}
             active={brain?.mode === 'sprint'}
             title="冲刺"
             lev={`${Math.min(10, brain?.leverage_cap ?? 10)}x`}
@@ -155,7 +159,7 @@ export default function MobileMine({ hasToken }: { hasToken: boolean }) {
             <div className="text-[12px] text-white/58 mt-0.5">立即停机所有策略与开仓，仅允许减仓</div>
           </div>
           <button
-            disabled={!hasToken || busy}
+            disabled={!canOperate || busy}
             onClick={() => setKillOpen(true)}
             className="shrink-0 px-4 h-10 rounded-xl text-[13px] font-bold text-[#ff4d67] border border-[#ff4d67]/45 bg-[#ff4d67]/10"
           >
@@ -172,7 +176,7 @@ export default function MobileMine({ hasToken }: { hasToken: boolean }) {
         <InfoRow k="自动驾驶" v={brain?.enabled ? `运行中（${brain?.mode === 'sprint' ? '冲刺' : '稳健'} ${brain?.leverage}x · ${brain?.period}）` : '已刹车'} />
         <InfoRow k="执行通道" v={venue === 'okx' ? '实盘 · 真实资金' : '模拟 · 虚拟资金'} />
         <InfoRow k="OKX Key" v={hasKey ? `已连接（${sys?.env || '—'}）` : '未连接 · 请用 PC 端配置'} />
-        <InfoRow k="实时连接" v={!hasToken ? '公开行情' : wsConnected ? '正常' : '正在重连'} />
+        <InfoRow k="实时连接" v={!canOperate ? '公开行情定时刷新' : wsConnected ? '正常' : '正在重连'} />
       </MCard>
 
       {/* 模拟盘重置 */}
@@ -183,7 +187,7 @@ export default function MobileMine({ hasToken }: { hasToken: boolean }) {
             <div className="text-[12px] text-white/58 mt-0.5">恢复为 10,000 USDT 初始资金</div>
           </div>
           <button
-            disabled={!hasToken || busy}
+            disabled={!canOperate || busy}
             className="shrink-0 px-4 h-10 rounded-xl text-[13px] font-medium text-white/75 border border-white/15 bg-white/[0.06]"
             onClick={() => setResetOpen(true)}
           >

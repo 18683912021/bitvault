@@ -118,6 +118,11 @@ CREATE TABLE IF NOT EXISTS notifications (
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY, value TEXT
 );
+CREATE TABLE IF NOT EXISTS browser_sessions (
+    id TEXT PRIMARY KEY, role TEXT NOT NULL, code TEXT UNIQUE,
+    expires_at INTEGER NOT NULL, requester TEXT
+);
+CREATE INDEX IF NOT EXISTS browser_sessions_expiry ON browser_sessions(expires_at);
 """
 
 
@@ -246,6 +251,14 @@ def executemany(sql: str, seq: list[tuple]) -> None:
     with _lock:
         _conn.executemany(sql, seq)
         _conn.commit()
+
+
+def execute_count(sql: str, params: tuple = ()) -> int:
+    """Number of rows affected by one committed conditional write."""
+    with _lock:
+        cur = _conn.execute(sql, params)
+        _conn.commit()
+        return cur.rowcount
 
 
 def upsert_bars(rows: list[tuple]) -> int:

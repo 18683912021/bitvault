@@ -6,6 +6,7 @@ import { useAppStore } from '../store/useAppStore';
 import { useMarketStore } from '../store/useMarketStore';
 import { getBrainStatus, getBrainHistory, getForecast } from '../api/endpoints';
 import { usePaperAccount } from './usePaperAccount';
+import { useBrowserSession } from '../api/session';
 import { metaFromId } from '../components/InstrumentSelect';
 import { MCard, MCardTitle, PnLText, MDialog, MButton, fmtBig, toast } from './shared';
 import { humanizeReason, fmtClockShort } from '../utils/format';
@@ -23,7 +24,7 @@ const REGIME_CN: Record<string, string> = {
   low_vol: '低波动', high_vol: '高波动', extreme: '极端波动', unknown: '状态未知',
 };
 
-export default function MobileHome({ hasToken }: { hasToken: boolean }) {
+export default function MobileHome({ canOperate }: { canOperate: boolean }) {
   const nav = useNavigate();
   const venue = useAppStore((s) => s.venue);
   const instId = useAppStore((s) => s.instId);
@@ -37,7 +38,8 @@ export default function MobileHome({ hasToken }: { hasToken: boolean }) {
   const liveChg = ticker?.open24h ? ((ticker.last - ticker.open24h) / ticker.open24h) * 100 : null;
   const [brain, setBrain] = useState<any>(null);
   const [history, setHistory] = useState<any[]>([]);
-  const [paper] = usePaperAccount(hasToken && venue === 'paper', 3000);
+  const canRead = useBrowserSession(s => s.role === 'operator' || s.role === 'paper_read');
+  const [paper] = usePaperAccount(canRead && venue === 'paper', 3000);
   const [startOpen, setStartOpen] = useState(false);
   const [busy, setBusy] = useState(false);
 
@@ -152,7 +154,7 @@ export default function MobileHome({ hasToken }: { hasToken: boolean }) {
             </div>
           </div>
           <button
-            disabled={!hasToken || busy}
+            disabled={!canOperate || busy}
             onClick={() => (running ? setStartOpen(false) : setStartOpen(true))}
             className={`w-24 h-11 rounded-xl text-[14px] font-bold transition-all ${
               running
@@ -234,7 +236,7 @@ export default function MobileHome({ hasToken }: { hasToken: boolean }) {
             <div className="text-[20px] font-bold tabular-nums">{paper.positions.length}<span className="text-[12px] text-white/58 font-medium ml-0.5">个</span></div>
           </div>
         </div> : <span className="text-[13px] text-white/55">
-          {!hasToken ? '配置访问令牌后可查看账户资产' : isPaper ? '正在读取模拟账户…' : '实盘资产请在电脑端查看'}
+          {!canRead ? '登录后可查看账户资产' : isPaper ? '正在读取模拟账户…' : '实盘资产请在电脑端查看'}
         </span>}
       </MCard>
 

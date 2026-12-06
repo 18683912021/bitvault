@@ -14,6 +14,7 @@ from app import config, db
 from app.account.account_service import AccountService
 from app.api import routes, ws as ws_routes
 from app.api.auth import auth_middleware
+from app.api import browser_sessions
 from app.brain.autopilot import Autopilot
 from app.core import event_bus, security
 from app.exchange.okx_client import OkxClient
@@ -353,6 +354,7 @@ app.add_middleware(
     allow_headers=["Authorization", "Content-Type"],
 )
 app.include_router(routes.router)
+app.include_router(browser_sessions.router)
 app.include_router(ws_routes.router)
 
 if os.path.isdir(config.FRONTEND_DIST):

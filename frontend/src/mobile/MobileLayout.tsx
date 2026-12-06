@@ -7,8 +7,8 @@ import {
 } from '@ant-design/icons';
 import { useAppStore } from '../store/useAppStore';
 import { useMarketStore } from '../store/useMarketStore';
-import { getBrainStatus, getTicker, stopAutopilot, setVenue as apiSetVenue } from '../api/endpoints';
-import { tokenSource } from '../api/client';
+import { getBrainStatus, stopAutopilot, setVenue as apiSetVenue } from '../api/endpoints';
+import { useBrowserSession } from '../api/session';
 import { metaFromId } from '../components/InstrumentSelect';
 import { tradingProductLabel } from '../utils/tradingProduct';
 import { MSheet, MDialog, toast } from './shared';
@@ -16,6 +16,9 @@ import MobileHome from './MobileHome';
 import MobileInstruments from './MobileInstruments';
 import MobileMine from './MobileMine';
 import MobilePcHint from './MobilePcHint';
+import Orders from '../pages/Orders';
+import Account from '../pages/Account';
+import BrowserAccess from '../components/BrowserAccess';
 
 const TABS = [
   { path: '/', label: '驾驶舱', icon: RocketOutlined },
@@ -23,15 +26,19 @@ const TABS = [
   { path: '/settings', label: '我的', icon: UserOutlined },
 ];
 
-function pageFor(path: string, hasToken: boolean) {
-  if (path === '/') return <MobileHome hasToken={hasToken} />;
-  if (path === '/market' || path === '/orders' || path === '/account') return <MobileInstruments hasToken={hasToken} />;
-  if (path === '/settings') return <MobileMine hasToken={hasToken} />;
+function pageFor(path: string, canOperate: boolean, canReadAccount: boolean) {
+  if (path === '/') return <MobileHome canOperate={canOperate} />;
+  if (path === '/market') return <MobileInstruments canOperate={canOperate} />;
+  if (path === '/orders' || path === '/account') return <div className="p-3">
+    {canReadAccount ? (path === '/orders' ? <Orders /> : <Account />) : <BrowserAccess />}
+  </div>;
+  if (path === '/settings') return <MobileMine canOperate={canOperate} />;
   return <MobilePcHint />;
 }
 
-export default function MobileLayout({ hasToken }: { hasToken: boolean }) {
+export default function MobileLayout({ canOperate }: { canOperate: boolean }) {
   const nav = useNavigate();
+  const role = useBrowserSession(s => s.role);
   const { pathname } = useLocation();
   const instId = useAppStore((s) => s.instId);
   const venue = useAppStore((s) => s.venue);
@@ -47,21 +54,6 @@ export default function MobileLayout({ hasToken }: { hasToken: boolean }) {
   const hasKey = useAppStore((s) => s.hasKey);
   const setVenue = useAppStore((s) => s.setVenue);
   const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    if (wsConnected) return;
-    let active = true;
-    let timer: number;
-    const poll = async () => {
-      try {
-        const tick = await getTicker(instId);
-        if (active && tick.instId === instId) useMarketStore.getState().upsertTicker(tick);
-      } catch { /* 下一次刷新重试 */ }
-      if (active) timer = window.setTimeout(poll, 5000);
-    };
-    poll();
-    return () => { active = false; window.clearTimeout(timer); };
-  }, [instId, wsConnected]);
 
   useEffect(() => {
     const poll = async () => {
@@ -135,7 +127,7 @@ export default function MobileLayout({ hasToken }: { hasToken: boolean }) {
         </button>
         <div className="flex items-center gap-2">
           <button
-            disabled={!hasToken}
+            disabled={!canOperate}
             onClick={() => setVenueOpen(true)}
             className={`text-[11px] px-2 py-1 rounded-md border ${
               venue === 'okx' ? 'text-[#ff9eaa] border-[#ff4d67]/40 bg-[#ff4d67]/10' : 'text-[#7ba3ff] border-[#7ba3ff]/35 bg-[#3b82f6]/10'}`}
@@ -145,7 +137,7 @@ export default function MobileLayout({ hasToken }: { hasToken: boolean }) {
           </button>
           {/* 启停胶囊（呼吸灯） */}
           <button
-            disabled={!hasToken}
+            disabled={!canOperate}
             onClick={autopilotOn ? () => setBrakeOpen(true) : () => nav('/')}
             className={`h-8 px-3.5 rounded-full text-[12px] font-bold flex items-center gap-1.5 border transition-all ${
               autopilotOn
@@ -165,18 +157,18 @@ export default function MobileLayout({ hasToken }: { hasToken: boolean }) {
             ⚠ 风控已熔断：{risk.halt_reason || '触发熔断'}（仅允许减仓），前往「我的 → 风控状态」查看
           </div>
         )}
-        {!hasToken && pathname !== '/settings' && (
+        {(role === 'guest' || role === 'pending') && (pathname === '/' || pathname === '/market') && (
           <div className="mx-3 mt-2 flex items-center justify-between gap-2 rounded-xl border border-white/10 px-3 py-2 text-[12px] text-white/70">
-            <span>{tokenSource() === 'none' ? '公开行情 · 账户功能需访问令牌' : '访问令牌已失效 · 当前显示公开行情'}</span>
-            <button className="shrink-0 text-[#8ab0ff]" onClick={() => nav('/settings')}>配置令牌</button>
+            <span>公开行情</span>
+            <button className="shrink-0 text-[#8ab0ff]" onClick={() => nav('/settings')}>登录账户</button>
           </div>
         )}
-        {hasToken && !wsConnected && (
+        {canOperate && !wsConnected && (
           <div className="mx-3 mt-2 rounded-xl px-3 py-2 text-[12px] bg-[#ff7a45]/10 border border-[#ff7a45]/30 text-[#ffb37f]">
             正在重连实时推送，行情每 5 秒刷新
           </div>
         )}
-        {pageFor(pathname, hasToken)}
+        {pageFor(pathname, canOperate, canOperate || (role === 'paper_read' && venue === 'paper'))}
       </main>
 
       {/* 底部 TabBar（深色毛玻璃） */}

@@ -28,7 +28,9 @@ export default function RoundTripTable({ venue, pageSize = 10 }: { venue: 'paper
 
   const refresh = useCallback(async () => {
     setLoading(true);
-    try { setData(await getRoundtrips(venue, 200)); } finally { setLoading(false); }
+    try { setData(await getRoundtrips(venue, 200)); }
+    catch { /* Service and session errors are handled by the client. */ }
+    finally { setLoading(false); }
   }, [venue]);
 
   useEffect(() => {
