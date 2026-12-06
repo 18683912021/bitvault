@@ -10,7 +10,6 @@ import { isSignedIn, useBrowserSession } from '../api/session';
 import { metaFromId } from '../components/InstrumentSelect';
 import { MCard, MCardTitle, PnLText, MDialog, MButton, fmtBig, toast } from './shared';
 import { humanizeReason, fmtClockShort } from '../utils/format';
-import { tradingProductLabel } from '../utils/tradingProduct';
 
 const DIR: Record<string, { text: string; color: string }> = {
   up: { text: '看涨', color: '#ff4d67' },
@@ -148,7 +147,7 @@ export default function MobileHome({ canOperate }: { canOperate: boolean }) {
               <span className="text-white/45">·</span>
               <span>{REGIME_CN[brain?.regime] || brain?.regime || '—'}</span>
               <span className="text-white/45">·</span>
-              <span>{tradingProductLabel(instId, brain?.leverage ?? 2)} {brain?.leverage ?? 2}x</span>
+              <span>{brain?.mode === 'sprint' ? '冲刺' : '稳健'} {brain?.leverage ?? 2}x</span>
               <span className="text-white/45">·</span>
               <span>{brain?.period || '1H'}</span>
             </div>

@@ -9,11 +9,12 @@ import { getStatus, getPaperAccount, resetPaperAccount,
   type ApiKeyRow, type ApiKeyIn } from '../api/endpoints';
 import { fmtTime } from '../utils/format';
 import type { PaperAccount } from '../api/types';
-import BrowserAccess from '../components/BrowserAccess';
-import { useBrowserSession } from '../api/session';
+import { isSignedIn, useBrowserSession } from '../api/session';
 
 export default function Settings() {
-  const canOperate = useBrowserSession(s => s.role === 'operator');
+  const role = useBrowserSession(s => s.role);
+  const canOperate = role === 'operator';
+  const canReadPaper = isSignedIn(role);
   const setEnv = useAppStore((s) => s.setEnv);
   const setHasKey = useAppStore((s) => s.setHasKey);
   const setRisk = useAppStore((s) => s.setRisk);
@@ -52,12 +53,12 @@ export default function Settings() {
 
   useEffect(() => {
     refresh();
-    if (!canOperate) return;
+    if (!canReadPaper) return;
     loadPaper();
-    loadKeys();
+    if (canOperate) loadKeys();
     const t = setInterval(loadPaper, 5000);
     return () => clearInterval(t);
-  }, [canOperate, refresh, loadPaper, loadKeys]);
+  }, [canReadPaper, canOperate, refresh, loadPaper, loadKeys]);
 
   const buildForm = (): ApiKeyIn | null => {
     if (!kName.trim()) { message.warning('请填写名称'); return null; }
@@ -113,12 +114,10 @@ export default function Settings() {
     });
   };
 
-  if (!canOperate) return <BrowserAccess />;
   return (
     <div>
-      <BrowserAccess />
       {/* OKX API Key 管理（自行填写，无预置） */}
-      <Card size="small" title={<><KeyOutlined /> OKX API Key 管理</>} style={{ marginBottom: 16 }}
+      {canOperate && <Card size="small" title={<><KeyOutlined /> OKX API Key 管理</>} style={{ marginBottom: 16 }}
         extra={<Button size="small" icon={<ReloadOutlined />} onClick={loadKeys}>刷新</Button>}>
         <Alert type="info" showIcon style={{ marginBottom: 12 }}
           message="密钥安全提示"
@@ -160,7 +159,7 @@ export default function Settings() {
             />
           </Col>
         </Row>
-      </Card>
+      </Card>}
 
       <Row gutter={16}>
         {/* 本地模拟盘重置 */}
@@ -173,12 +172,13 @@ export default function Settings() {
                 <InputNumber
                   size="small"
                   min={100}
+                  disabled={!canOperate}
                   value={paperInitial}
                   onChange={(v) => setPaperInitial(v || 10000)}
                   addonAfter="USDT"
                   style={{ width: 150 }}
                 />
-                <Button size="small" danger onClick={() => {
+                <Button size="small" danger disabled={!canOperate} onClick={() => {
                   Modal.confirm({
                     title: '重置模拟账户？',
                     content: `将清空全部模拟持仓和交易记录，初始资金设为 ${paperInitial} USDT。`,
@@ -203,7 +203,6 @@ export default function Settings() {
             </Typography.Paragraph>
           </Card>
         </Col>
-
 
         {/* 系统信息 */}
         <Col xs={24} lg={10}>

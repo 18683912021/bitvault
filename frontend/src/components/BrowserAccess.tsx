@@ -1,15 +1,14 @@
 import { useState } from 'react';
 import { Button, Card, Input, Select, Space, Typography } from 'antd';
-import { approveBrowser, changeSession, isSignedIn, roleLabels, useBrowserSession } from '../api/session';
+import { approveBrowser, changeSession, isSignedIn, useBrowserSession } from '../api/session';
 import type { AccessRole } from '../api/session';
 
-export default function BrowserAccess() {
+export default function BrowserAccess({ manage = false }: { manage?: boolean }) {
   const session = useBrowserSession();
   const [code, setCode] = useState('');
   const [role, setRole] = useState<AccessRole>('paper_read');
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
-  const signedLabel = isSignedIn(session.role) ? roleLabels[session.role] : null;
   const run = async (action: () => Promise<unknown>) => {
     setBusy(true);
     setNotice('');
@@ -17,12 +16,11 @@ export default function BrowserAccess() {
     catch (e) { setNotice(e instanceof Error ? e.message : '请求失败，请重试'); }
     finally { setBusy(false); }
   };
-  return <Card size="small" title={signedLabel ? '浏览器登录' : '登录 BitVault'} style={{ marginBottom: 16 }}>
-    <Space direction="vertical" style={{ width: '100%' }}>
-      {session.role === 'loading' ? '正在检查登录状态…' : signedLabel ? <>
-        <span>已登录 · {signedLabel}</span>
-        {session.role === 'paper_read' && <span>切换标的、杠杆和启停自动驾驶需要模拟盘驾驶权限。</span>}
-        <Button size="small" disabled={busy} onClick={() => run(() => changeSession('logout'))}>退出登录</Button>
+  if (session.role === 'loading') return null;
+  if (isSignedIn(session.role)) {
+    if (!manage) return <span>当前账户无权访问此内容。</span>;
+    return (
+      <Space direction="vertical" style={{ padding: 16 }}>
         {session.role === 'operator' && <>
           <Typography.Text strong>授权其他浏览器</Typography.Text>
           <Input aria-label="待授权浏览器编号" placeholder="另一台设备显示的编号" value={code}
@@ -34,8 +32,16 @@ export default function BrowserAccess() {
             setCode(''); setRole('paper_read'); setNotice('已授权该浏览器');
           })}>确认授权</Button>
         </>}
-      </> : session.role === 'pending' ? <>
-        <span>在已登录的管理设备打开「设置 → 授权其他浏览器」，确认下方编号。编号五分钟内有效。</span>
+        <Button size="small" disabled={busy} onClick={() => run(() => changeSession('logout'))}>退出登录</Button>
+        {notice && <span role="status">{notice}</span>}
+        <a href="/settings">返回设置</a>
+      </Space>
+    );
+  }
+  return <Card size="small" title="登录 BitVault" style={{ marginBottom: 16 }}>
+    <Space direction="vertical" style={{ width: '100%' }}>
+      {session.role === 'pending' ? <>
+        <span>在已登录的管理设备打开 <a href="/settings?access=1">/settings?access=1</a>，确认下方编号。编号五分钟内有效。</span>
         <Typography.Text strong style={{ fontSize: 21, letterSpacing: 2 }}>
           {session.code?.slice(0, 5)}-{session.code?.slice(5)}
         </Typography.Text>

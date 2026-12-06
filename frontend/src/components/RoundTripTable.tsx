@@ -74,7 +74,6 @@ export default function RoundTripTable({ venue, pageSize = 10 }: { venue: 'paper
         </Col>
       </Row>
       {verified.length < closed.length && <div style={pad}>部分轮次费用币种或规格待核对，暂不计入收益和胜率。</div>}
-      <div style={{ ...pad, color: '#8c8c8c', fontSize: 12 }}>每轮合并分批平仓；已核算表示成交与交易费资料齐全，以上收益未计借币利息及资金费。</div>
       <Table
         style={{ marginTop: 8, padding: '0 16px 8px' }}
         size="small"

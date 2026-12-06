@@ -9,8 +9,6 @@ import { metaFromId } from '../components/InstrumentSelect';
 import { MCard, MCardTitle, MButton, MDialog, PnLText, toast } from './shared';
 import { tradingProductLabel } from '../utils/tradingProduct';
 import BrowserAccess from '../components/BrowserAccess';
-import PaperLeverageSelect from '../components/PaperLeverageSelect';
-import PaperForwardCheck from '../components/PaperForwardCheck';
 
 export default function MobileMine({ canDrive }: { canDrive: boolean }) {
   const nav = useNavigate();
@@ -87,9 +85,7 @@ export default function MobileMine({ canDrive }: { canDrive: boolean }) {
   };
 
   const entries = [
-    { to: '/orders', label: '订单与成交', desc: '挂单、历史订单和费后盈亏' },
-    { to: '/account', label: '账户资产', desc: '账户权益和持仓明细' },
-    { to: '/risk', label: '风控中心', desc: '决策周期、熔断状态和风控规则' },
+    { to: '/risk', label: '风控中心', desc: '熔断状态 / 规则配置（建议 PC 操作）' },
     { to: '/strategies', label: '策略实例', desc: '回测与实例管理（建议 PC 操作）' },
     { to: '/backtest', label: '回测中心', desc: '历史回测（建议 PC 操作）' },
     { to: '/notifications', label: '通知中心', desc: '系统通知' },
@@ -97,7 +93,7 @@ export default function MobileMine({ canDrive }: { canDrive: boolean }) {
 
   return (
     <div className="space-y-3.5 p-3.5">
-      <BrowserAccess />
+      {(role === 'guest' || role === 'pending') && <BrowserAccess />}
       {/* 账户卡 */}
       <MCard glow>
         <MCardTitle title={venue === 'paper' ? '模拟盘账户' : 'OKX 实盘账户'} extra={
@@ -123,8 +119,6 @@ export default function MobileMine({ canDrive }: { canDrive: boolean }) {
         </span>}
       </MCard>
 
-      {canRead && venue === 'paper' && <PaperForwardCheck />}
-
       {/* 驾驶模式 */}
       <MCard>
         <MCardTitle title="驾驶模式（杠杆）" extra={
@@ -148,12 +142,6 @@ export default function MobileMine({ canDrive }: { canDrive: boolean }) {
             onClick={() => setModeConfirm('sprint')}
           />
         </div>
-        {canDrive && venue === 'paper' && brain && <div className="mt-3 flex items-center justify-between text-[13px]">
-          <span>杠杆倍数</span>
-          <PaperLeverageSelect value={brain.leverage} cap={brain.leverage_cap ?? 10}
-            refresh={async () => setBrain(await getBrainStatus())} />
-        </div>}
-        <p className="mt-3 text-[11px] text-white/50">杠杆调整保证金需求，下单金额由风险预算和单笔上限决定。</p>
       </MCard>
 
       {/* 紧急制动 */}

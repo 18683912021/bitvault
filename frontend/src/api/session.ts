@@ -7,9 +7,6 @@ import { useStrategyStore } from '../store/useStrategyStore';
 
 export type AccessRole = 'paper_read' | 'paper_control' | 'operator';
 export type BrowserRole = 'loading' | 'guest' | 'pending' | AccessRole;
-export const roleLabels: Record<AccessRole, string> = {
-  paper_read: '模拟盘只读', paper_control: '模拟盘驾驶', operator: '交易与管理',
-};
 export function isSignedIn(role: BrowserRole): role is AccessRole {
   return role === 'paper_read' || role === 'paper_control' || role === 'operator';
 }

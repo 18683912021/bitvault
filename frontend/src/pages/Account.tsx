@@ -8,20 +8,18 @@ import { ReloadOutlined } from '@ant-design/icons';
 import { useNavigate } from 'react-router-dom';
 import RoundTripTable from '../components/RoundTripTable';
 import { useBrowserSession } from '../api/session';
-import PaperForwardCheck from '../components/PaperForwardCheck';
 import { useAppStore } from '../store/useAppStore';
 import { useAccountStore } from '../store/useAccountStore';
 import {
   getAccountSummary, getPaperAccount, resetPaperAccount,
 } from '../api/endpoints';
 import { fmtPx, pnlColor } from '../utils/format';
-import { tradingProductLabel, livePositionDisplay } from '../utils/tradingProduct';
+import { livePositionDisplay } from '../utils/tradingProduct';
 import type { PaperAccount } from '../api/types';
 
 interface PosRow {
   key: string; inst: string; dir: '多' | '空' | '待确认'; sz: number | null; unit: string;
   openPx: number | null; markPx: number; upl: number | null;
-  product?: string; borrow?: string;
 }
 
 export default function Account() {
@@ -87,17 +85,13 @@ export default function Account() {
         key: `${p.inst_id}:${p.side || 'long'}:${i}`, inst: p.inst_id, dir: (p.side === 'short' ? '空' : '多') as '多' | '空', sz: p.sz,
         unit: p.inst_id.endsWith('-SWAP') ? '张' : p.inst_id.split('-')[0],
         openPx: p.entry_px ?? null, markPx: p.last, upl: p.upl ?? null,
-        product: p.product_kind ? ({ cash: '现货', margin: '杠杆现货', swap: '永续合约' }[p.product_kind])
-          : tradingProductLabel(p.inst_id, p.leverage),
-        borrow: p.borrow ? `${p.borrow.principal.toFixed(6)} ${p.borrow.ccy}（未计息）` : '—',
       }))
     : positions.map((p, i) => {
         const display = livePositionDisplay(p);
         return {
           key: p.posId || `${p.instId}:${p.mgnMode}:${p.posSide}:${p.posCcy}:${i}`, inst: p.instId,
-          dir: display.dir, sz: display.size, unit: display.unit, product: display.product,
+          dir: display.dir, sz: display.size, unit: display.unit,
           openPx: p.avgPx, markPx: p.markPx, upl: p.upl,
-          borrow: p.liabCcy ? `${(p.liab || 0).toFixed(6)} ${p.liabCcy} + 利息 ${(p.interest || 0).toFixed(6)}` : '—',
         };
       });
 
@@ -128,8 +122,6 @@ export default function Account() {
         </Space>
       </div>
 
-      {isPaper && <PaperForwardCheck />}
-
       <Row gutter={16}>
         <Col xs={12} md={6}>
           <Card size="small"><Statistic title="权益" value={equity} precision={2} suffix="USDT" loading={loading} /></Card>
@@ -156,8 +148,6 @@ export default function Account() {
           columns={[
             { title: '标的', dataIndex: 'inst', width: 120 },
             { title: '方向', dataIndex: 'dir', width: 60, render: (d: string) => <Tag color={d === '多' ? 'red' : d === '空' ? 'green' : undefined}>{d}</Tag> },
-            { title: '产品', dataIndex: 'product' },
-            { title: isPaper ? '模型借币本金' : '借币本金 / 应计利息', dataIndex: 'borrow' },
             { title: '数量', dataIndex: 'sz', render: (v: number | null, r: PosRow) => v == null ? '待确认' : `${v.toFixed(6)} ${r.unit}` },
             { title: '开仓价', dataIndex: 'openPx', render: (v: number | null) => v ? fmtPx(v) : '--' },
             { title: '标记价', dataIndex: 'markPx', render: fmtPx },

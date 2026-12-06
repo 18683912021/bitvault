@@ -8,7 +8,7 @@ import {
 import { useAppStore } from '../store/useAppStore';
 import { useMarketStore } from '../store/useMarketStore';
 import { getBrainStatus, stopAutopilot, setVenue as apiSetVenue } from '../api/endpoints';
-import { canControlDriving, canViewAccount, useBrowserSession } from '../api/session';
+import { canControlDriving, useBrowserSession } from '../api/session';
 import type { BrowserRole } from '../api/session';
 import { metaFromId } from '../components/InstrumentSelect';
 import { tradingProductLabel } from '../utils/tradingProduct';
@@ -17,10 +17,6 @@ import MobileHome from './MobileHome';
 import MobileInstruments from './MobileInstruments';
 import MobileMine from './MobileMine';
 import MobilePcHint from './MobilePcHint';
-import Orders from '../pages/Orders';
-import Account from '../pages/Account';
-import Risk from '../pages/Risk';
-import BrowserAccess from '../components/BrowserAccess';
 
 const TABS = [
   { path: '/', label: '驾驶舱', icon: RocketOutlined },
@@ -30,13 +26,8 @@ const TABS = [
 
 function pageFor(path: string, role: BrowserRole, venue: string) {
   const canDrive = canControlDriving(role, venue);
-  const canReadAccount = canViewAccount(role, venue);
   if (path === '/') return <MobileHome canOperate={canDrive} />;
-  if (path === '/market') return <MobileInstruments canDrive={canDrive} />;
-  if (path === '/orders' || path === '/account') return <div className="p-3">
-    {canReadAccount ? (path === '/orders' ? <Orders /> : <Account />) : <BrowserAccess />}
-  </div>;
-  if (path === '/risk' && canReadAccount) return <div className="p-3"><Risk /></div>;
+  if (path === '/market' || path === '/orders' || path === '/account') return <MobileInstruments canDrive={canDrive} />;
   if (path === '/settings') return <MobileMine canDrive={canDrive} />;
   return <MobilePcHint />;
 }
@@ -161,12 +152,6 @@ export default function MobileLayout() {
         {risk?.halted && (
           <div className="mx-3 mt-2 rounded-xl px-3 py-2.5 text-[12px] bg-gradient-to-r from-[#ff4d67]/20 to-[#ff7a45]/15 border border-[#ff4d67]/40 text-[#ff9eaa]">
             ⚠ 风控已熔断：{risk.halt_reason || '触发熔断'}（仅允许减仓），前往「我的 → 风控状态」查看
-          </div>
-        )}
-        {(role === 'guest' || role === 'pending') && (pathname === '/' || pathname === '/market') && (
-          <div className="mx-3 mt-2 flex items-center justify-between gap-2 rounded-xl border border-white/10 px-3 py-2 text-[12px] text-white/70">
-            <span>公开行情</span>
-            <button className="shrink-0 text-[#8ab0ff]" onClick={() => nav('/settings')}>登录账户</button>
           </div>
         )}
         {canOperate && !wsConnected && (
