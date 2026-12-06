@@ -20,7 +20,14 @@ router = APIRouter(prefix="/api/browser")
 COOKIE = "__Host-bv_session"
 PAIR_SECONDS = 300
 SESSION_SECONDS = 7 * 86400
-ROLES = ("paper_read", "operator")
+ROLES = ("paper_read", "paper_control", "operator")
+# Fields the paper driving interface can change. Other settings belong to the owner.
+PAPER_DRIVING_FIELDS = {
+    "/api/instrument": {"inst_id"},
+    "/api/brain/config": {"mode", "leverage", "period"},
+    "/api/brain/autopilot/start": set(),
+    "/api/brain/autopilot/stop": set(),
+}
 
 
 def _digest(value: str) -> str:
@@ -139,7 +146,7 @@ def migrate(request: Request):
 
 class Approval(BaseModel):
     code: str
-    role: Literal["paper_read", "operator"] = "paper_read"
+    role: Literal["paper_read", "paper_control", "operator"] = "paper_read"
 
 
 def approve_code(code: str, role: str) -> bool:

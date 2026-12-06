@@ -1,5 +1,5 @@
 import { message } from 'antd';
-import { canRequest, sessionExpired, useBrowserSession } from './session';
+import { canRequest, isSignedIn, sessionExpired, useBrowserSession } from './session';
 
 // 统一 fetch 封装：base = /api，错误 → antd message.error，含中文释义。
 // 注：使用静态 message API（antD 5）。main.tsx 已用 App 包裹，但 client 在 React 树外，
@@ -77,7 +77,7 @@ async function request<T>(method: string, path: string, opts?: {
       const detail =
         (data && (data.detail ?? data.error ?? data.msg)) ||
         `HTTP ${resp.status}`;
-      if (resp.status === 401 && (role === 'operator' || role === 'paper_read')) {
+      if (resp.status === 401 && isSignedIn(role)) {
         if (role === useBrowserSession.getState().role) sessionExpired();
         throw new ApiError(401, '登录已过期，请重新登录');
       }

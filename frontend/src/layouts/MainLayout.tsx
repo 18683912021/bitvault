@@ -4,7 +4,8 @@ import { Layout, Menu, Badge, Space, Typography, Button, theme } from 'antd';
 import {
   DashboardOutlined, WalletOutlined,
   UnorderedListOutlined, SafetyCertificateOutlined,
-  SettingOutlined, BellOutlined, WifiOutlined, DisconnectOutlined,
+  SettingOutlined, BellOutlined, WifiOutlined, DisconnectOutlined, LineChartOutlined,
+  ExperimentOutlined, RobotOutlined,
 } from '@ant-design/icons';
 import KillSwitch from '../components/KillSwitch';
 import HeaderControl from '../components/HeaderControl';
@@ -13,7 +14,7 @@ import MobileLayout from '../mobile/MobileLayout';
 import { useAppStore } from '../store/useAppStore';
 import { useBitVaultWS } from '../ws/useBitVaultWS';
 import { getStatus, getNotifications, getTicker } from '../api/endpoints';
-import { useBrowserSession, useSessionSync } from '../api/session';
+import { canControlDriving, canViewAccount, isSignedIn, roleLabels, useBrowserSession, useSessionSync } from '../api/session';
 import BrowserAccess from '../components/BrowserAccess';
 import { useMarketStore } from '../store/useMarketStore';
 import { fmtTime } from '../utils/format';
@@ -22,9 +23,13 @@ const { Header, Sider, Content } = Layout;
 
 const NAV = [
   { key: '/', label: '总览', icon: <DashboardOutlined /> },
+  { key: '/market', label: '行情', icon: <LineChartOutlined /> },
   { key: '/account', label: '账户资产', icon: <WalletOutlined /> },
   { key: '/orders', label: '订单管理', icon: <UnorderedListOutlined /> },
   { key: '/risk', label: '风控中心', icon: <SafetyCertificateOutlined /> },
+  { key: '/strategies', label: '策略实例', icon: <RobotOutlined />, admin: true },
+  { key: '/backtest', label: '回测中心', icon: <ExperimentOutlined />, admin: true },
+  { key: '/notifications', label: '通知中心', icon: <BellOutlined />, admin: true },
   { key: '/settings', label: '系统设置', icon: <SettingOutlined /> },
 ];
 
@@ -46,6 +51,7 @@ export default function MainLayout() {
   const canOperate = role === 'operator';
   const instId = useAppStore(s => s.instId);
   const venue = useAppStore(s => s.venue);
+  const canDrive = canControlDriving(role, venue);
   useBitVaultWS(canOperate);
 
   useEffect(() => {
@@ -101,11 +107,11 @@ export default function MainLayout() {
 
   // 移动端（H5）：独立信息架构与交互层（顶部驾驶条 + 底部 TabBar），PC 布局不受影响。
   if (isMobile) {
-    return <MobileLayout canOperate={canOperate} />;
+    return <MobileLayout />;
   }
 
   const publicPage = ['/', '/market'].includes(loc.pathname);
-  const paperPage = venue === 'paper' && role === 'paper_read' && ['/orders', '/account'].includes(loc.pathname);
+  const paperPage = canViewAccount(role, venue) && ['/orders', '/account', '/risk'].includes(loc.pathname);
   const showPage = publicPage || canOperate || paperPage;
   // 顶部保持中性简洁：自动驾驶跟随系统级模式（顶栏 Switch + 彩色徽章 + 模式切换）
 
@@ -135,7 +141,7 @@ export default function MainLayout() {
           theme="dark"
           mode="inline"
           selectedKeys={[loc.pathname]}
-          items={NAV}
+          items={NAV.filter(item => !item.admin || canOperate).map(({ key, label, icon }) => ({ key, label, icon }))}
           onClick={({ key }) => nav(key)}
         />
         <div style={{ padding: '8px 16px', color: '#888', fontSize: 11 }}>
@@ -166,13 +172,13 @@ export default function MainLayout() {
               {wsConnected ? (
                 <><WifiOutlined /> 已连接</>
               ) : (
-                <><DisconnectOutlined /> {canOperate ? '连接中…' : role === 'paper_read' ? '模拟盘只读' : '公开浏览'}</>
+                <><DisconnectOutlined /> {canOperate ? '连接中…' : isSignedIn(role) ? roleLabels[role] : '公开浏览'}</>
               )}
             </Typography.Text>
           </Space>
           <Space size="middle">
+            {canDrive && <HeaderControl canSwitchVenue={canOperate} />}
             {canOperate ? <>
-            <HeaderControl />
             <Badge
               count={unread}
               size="small"
@@ -185,7 +191,7 @@ export default function MainLayout() {
               />
             </Badge>
             <KillSwitch />
-            </> : <Button onClick={() => nav('/settings')}>{role === 'paper_read' ? '登录设置' : '登录账户'}</Button>}
+            </> : <Button onClick={() => nav('/settings')}>{isSignedIn(role) ? '登录设置' : '登录账户'}</Button>}
           </Space>
         </Header>
         <Content style={{ margin: 16, padding: 16, background: token.colorBgContainer, borderRadius: 8, minHeight: 'auto' }}>

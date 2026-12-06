@@ -1,5 +1,6 @@
 import time
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import FastAPI
@@ -9,6 +10,10 @@ from starlette.websockets import WebSocketDisconnect
 from app import config
 from app.api import browser_sessions as sessions, ws
 from app.api.auth import auth_middleware
+from app.api import routes
+from app.brain.autopilot import Autopilot
+from app.main import Services
+from conftest import FakeRisk
 
 ORIGIN = "https://bitvault.test"
 BROWSER = {"origin": ORIGIN, "x-bitvault-browser": "1"}
@@ -50,6 +55,7 @@ def test_pairing_is_device_bound_one_time_and_limited_to_paper(app):
         for path in ("/api/orders", "/api/orders?venue=okx", "/api/orders?venue=okx&venue=paper", "/api/keys"):
             assert phone.get(path).status_code == 403
         assert phone.post("/api/risk/rules?confirm=true", headers=BROWSER).status_code == 403
+        assert phone.post("/api/brain/config?confirm=true", headers=BROWSER, json={"leverage": 3}).status_code == 403
         assert phone.post("/api/browser/approve", headers=BROWSER, json=body).status_code == 403
         with pytest.raises(WebSocketDisconnect), phone.websocket_connect("wss://bitvault.test/ws", headers=BROWSER):
             pass
@@ -86,3 +92,48 @@ def test_expired_pair_and_rotated_service_credential(app, fresh_db, monkeypatch)
         monkeypatch.setattr(config, "API_TOKEN", "new-owner-secret")
         assert pc.get("/api/browser/session").json() == {"role": "guest"}
         assert pc.get("/api/keys", headers=API).status_code == 401
+
+
+def test_paper_driver_controls_work_only_on_the_active_simulator(app, fresh_db):
+    app.include_router(routes.router)
+    svc = Services.__new__(Services)
+    svc.venue, svc.inst_id = "paper", "ETH-USDT"
+    svc.risk = FakeRisk()
+    svc.risk.lever_cap = 10
+    svc.data = SimpleNamespace(is_supported=lambda inst: inst in ("ETH-USDT", "BTC-USDT"),
+                               set_active_inst=AsyncMock())
+    svc.brain = Autopilot(svc.data, None, svc.risk)
+    svc.brain.bind_svc(svc)
+    app.state.svc = svc
+    with TestClient(app, base_url=ORIGIN) as driver:
+        code = driver.post("/api/browser/pair", headers=BROWSER).json()["code"]
+        assert driver.post("/api/browser/approve", headers=API, json={"code": code, "role": "paper_control"}).is_success
+        assert driver.get("/api/browser/session").json()["role"] == "paper_control"
+        assert driver.get("/api/orders?venue=paper").is_success
+        assert driver.post("/api/brain/config", headers=BROWSER, json={"leverage": 3}).status_code == 400
+        def change(path, **parameters):
+            return driver.post("/api/" + path, headers=BROWSER, json={"confirm": True, **parameters})
+        assert change("brain/autopilot/start").is_success and svc.brain.config()["enabled"]
+        assert change("instrument", inst_id="BTC-USDT").is_success
+        assert svc.inst_id == fresh_db.get_setting("system_inst_id") == "BTC-USDT"
+        assert not svc.brain.config()["enabled"]
+        assert change("brain/config", mode="sprint", leverage=7, period="15m").is_success
+        cfg = fresh_db.get_setting("autopilot_config_paper")
+        assert (cfg["mode"], cfg["leverage"], cfg["period"]) == ("sprint", 7, "15m")
+        assert change("brain/autopilot/start").is_success and svc.brain.config()["enabled"]
+        assert change("brain/autopilot/stop").is_success and not svc.brain.config()["enabled"]
+        assert svc.brain.is_running()
+        assert change("brain/config", leverage=11).status_code == 400
+        assert change("brain/config", mode="other").status_code == 400
+        assert change("brain/config", daily_loss_limit_usdt=0).status_code == 403
+        assert change("brain/autopilot/start", leverage=200).status_code == 403
+        assert driver.post("/api/brain/config?confirm=true", headers={"origin": ORIGIN}, json={"leverage": 6}).status_code == 403
+        for path in ("venue", "keys", "order/place", "risk/rules", "paper/reset", "browser/approve"):
+            assert change(path).status_code == 403
+        assert driver.get("/api/orders?venue=okx").status_code == 403
+        svc.venue = "okx"
+        for path, fields in (("instrument", {"inst_id": "ETH-USDT"}), ("brain/config", {"leverage": 3}),
+                             ("brain/autopilot/start", {}), ("brain/autopilot/stop", {})):
+            assert change(path, **fields).status_code == 403
+        assert svc.inst_id == "BTC-USDT" and fresh_db.get_setting("autopilot_config_okx") is None
+        assert driver.post("/api/brain/config?confirm=true&venue=paper", headers=API, json={"leverage": 3}).status_code == 409

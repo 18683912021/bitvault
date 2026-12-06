@@ -6,10 +6,11 @@ import { ThunderboltOutlined, ExperimentOutlined, FireFilled } from '@ant-design
 import { useAppStore } from '../store/useAppStore';
 import { getBrainStatus, startAutopilot, stopAutopilot, setVenue as apiSetVenue } from '../api/endpoints';
 import InstrumentSelect from './InstrumentSelect';
+import PaperLeverageSelect from './PaperLeverageSelect';
 import { tradingProductLabel } from '../utils/tradingProduct';
 import type { BrainStatus } from '../api/types';
 
-export default function HeaderControl() {
+export default function HeaderControl({ canSwitchVenue }: { canSwitchVenue: boolean }) {
   const { message } = App.useApp();
   const autopilotOn = useAppStore((s) => s.autopilotOn);
   const setAutopilotOn = useAppStore((s) => s.setAutopilotOn);
@@ -94,7 +95,10 @@ export default function HeaderControl() {
         <InstrumentSelect switcher />
       </Tooltip>
 
-      {brain && (
+      {brain && venue === 'paper' ? (
+        <PaperLeverageSelect value={brain.leverage ?? 1} cap={brain.leverage_cap ?? 10}
+          refresh={async () => setBrain(await getBrainStatus())} />
+      ) : brain && (
         <Tooltip title="杠杆调整保证金需求，下单金额由风险预算和单笔上限决定">
           <Tag style={{ margin: 0 }}>{tradingProductLabel(instId, brain.leverage)} {brain.leverage}x</Tag>
         </Tooltip>
@@ -127,7 +131,7 @@ export default function HeaderControl() {
       )}
 
       {/* 模式切换器 */}
-      <Segmented
+      {canSwitchVenue && <Segmented
         size="small"
         disabled={switching}
         value={venue}
@@ -136,7 +140,7 @@ export default function HeaderControl() {
           { label: '模拟', value: 'paper' },
           { label: '实盘', value: 'okx' },
         ]}
-      />
+      />}
     </Space>
   );
 }

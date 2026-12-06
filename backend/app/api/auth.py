@@ -15,7 +15,7 @@ from fastapi import Request, Response
 from starlette.responses import JSONResponse
 
 from app import config
-from app.api.browser_sessions import browser_write, paper_read_allowed, session_for
+from app.api.browser_sessions import PAPER_DRIVING_FIELDS, browser_write, paper_read_allowed, session_for
 
 log = logging.getLogger("bitvault.auth")
 
@@ -66,10 +66,13 @@ def _check_token(request: Request) -> Response | None:
     session = session_for(request)
     if not session or session["role"] == "pending":
         return JSONResponse(status_code=401, content={"detail": "请先登录 BitVault"})
-    if session["role"] == "paper_read" and paper_read_allowed(request):
+    role = session["role"]
+    if role in ("paper_read", "paper_control") and paper_read_allowed(request):
         return None
-    if session["role"] != "operator":
-        return JSONResponse(status_code=403, content={"detail": "此登录仅可查看模拟盘"})
+    if role == "paper_control" and request.method == "POST" and request.url.path in PAPER_DRIVING_FIELDS:
+        request.state.paper_control = True
+    elif role != "operator":
+        return JSONResponse(status_code=403, content={"detail": "此操作超出当前浏览器权限"})
     if request.method not in ("GET", "HEAD") and not browser_write(request):
         return JSONResponse(status_code=403, content={"detail": "请从本站发起操作"})
     return None

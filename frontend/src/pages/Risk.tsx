@@ -5,6 +5,7 @@ import {
 } from 'antd';
 import { ReloadOutlined, UnlockOutlined } from '@ant-design/icons';
 import KillSwitch from '../components/KillSwitch';
+import { canControlDriving, useBrowserSession } from '../api/session';
 import { useAppStore } from '../store/useAppStore';
 import { getRiskRules, updateRiskRule, getRiskEvents, getRiskStatus, riskResume,
          getBrainStatus, updateBrainConfig } from '../api/endpoints';
@@ -23,9 +24,14 @@ const RULE_LABEL: Record<string, string> = {
 };
 
 export default function Risk() {
+  const role = useBrowserSession(s => s.role);
+  const venue = useAppStore(s => s.venue);
+  const admin = role === 'operator';
+  const canDrive = canControlDriving(role, venue);
   const risk = useAppStore((s) => s.risk);
   const setRisk = useAppStore((s) => s.setRisk);
   const [rules, setRules] = useState<Record<string, RiskRuleEntry>>({});
+  const visibleRules = admin ? rules : risk?.rules ?? {};
   const [events, setEvents] = useState<RiskEvent[]>([]);
   const [editing, setEditing] = useState<string | null>(null);
   const [form] = Form.useForm();
@@ -48,13 +54,14 @@ export default function Risk() {
       content: '自动驾驶将在新周期的每根 K 线收盘评估（开仓条件、风控、杠杆均不变）。',
       okText: '确认修改',
       cancelText: '取消',
-      onOk: () => { savePeriod2(v); },
+      onOk: () => savePeriod2(v),
     });
   };
   const savePeriod2 = async (v: string) => {
     setSavingPeriod(true);
     try {
-      await updateBrainConfig({ period: v });
+      const result = await updateBrainConfig({ period: v }, venue);
+      setPeriod(result.config.period);
       message.success(`决策周期已切换到 ${v}（立即生效）`);
     } catch (e: any) {
       message.error('保存失败：' + (e?.message || '未知错误'));
@@ -72,10 +79,11 @@ export default function Risk() {
   }, [setRisk]);
 
   useEffect(() => {
+    if (!admin) return;
     refresh();
     const t = setInterval(refresh, 10000);
     return () => clearInterval(t);
-  }, [refresh]);
+  }, [admin, refresh]);
 
   const saveRule = async (type: string, params: Record<string, any>, enabled: boolean) => {
     await updateRiskRule(type, params, enabled);
@@ -96,7 +104,7 @@ export default function Risk() {
                   style={{ width: 110 }}
                   value={period}
                   onChange={(v) => changePeriod(v as string)}
-                  disabled={savingPeriod}
+                  disabled={!canDrive || savingPeriod}
                   options={PERIODS.map((p) => ({ value: p, label: p }))}
                 />
                 {savingPeriod && <Typography.Text type="secondary" style={{ fontSize: 12 }}>保存中…</Typography.Text>}
@@ -115,7 +123,7 @@ export default function Risk() {
                 showIcon
                 message="风控已熔断"
                 description={risk.halt_reason || '触发熔断，仅允许减仓'}
-                action={<Button danger icon={<UnlockOutlined />} onClick={() => riskResume().then(refresh)}>解除熔断</Button>}
+                action={admin && <Button danger icon={<UnlockOutlined />} onClick={() => riskResume().then(refresh)}>解除熔断</Button>}
               />
             ) : (
               <Alert type="success" showIcon message="风控正常" description="未触发熔断，策略可正常启动。" />
@@ -127,23 +135,23 @@ export default function Risk() {
               <Col span={8}><Statistic title="峰值权益" value={risk?.peak_equity ?? 0} precision={0} prefix="$" /></Col>
             </Row>
           </Card>
-          <Card size="small" title="紧急操作" style={{ marginTop: 12 }}>
+          {admin && <Card size="small" title="紧急操作" style={{ marginTop: 12 }}>
             <Space direction="vertical" style={{ width: '100%' }}>
               <KillSwitch />
               <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                 Kill Switch：撤全部挂单 + 市价全平 + 停止所有策略，失败自动重试 3 次。
               </Typography.Text>
             </Space>
-          </Card>
+          </Card>}
         </Col>
 
         <Col xs={24} lg={14}>
           <Card
             size="small"
             title="风控规则"
-            extra={<Button size="small" icon={<ReloadOutlined />} onClick={refresh}>刷新</Button>}
+            extra={admin && <Button size="small" icon={<ReloadOutlined />} onClick={refresh}>刷新</Button>}
           >
-            {Object.entries(rules).map(([type, entry]) => (
+            {Object.entries(visibleRules).map(([type, entry]) => (
               <div key={type} style={{ padding: '10px 0', borderBottom: '1px solid #f0f0f0' }}>
                 <Row align="middle" justify="space-between">
                   <Col>
@@ -155,7 +163,7 @@ export default function Risk() {
                       {Object.entries(entry.params).map(([k, v]) => `${k}=${v}`).join(' · ')}
                     </div>
                   </Col>
-                  <Col>
+                  {admin && <Col>
                     <Space>
                       <Switch
                         checked={entry.enabled}
@@ -163,9 +171,9 @@ export default function Risk() {
                       />
                       <Button size="small" onClick={() => { setEditing(type); form.setFieldsValue(entry.params); }}>编辑</Button>
                     </Space>
-                  </Col>
+                  </Col>}
                 </Row>
-                {editing === type && (
+                {admin && editing === type && (
                   <Form
                     form={form}
                     layout="inline"
@@ -187,12 +195,12 @@ export default function Risk() {
                 )}
               </div>
             ))}
-            {!Object.keys(rules).length && <Empty description="加载中" style={{ padding: 20 }} />}
+            {!Object.keys(visibleRules).length && <Empty description="加载中" style={{ padding: 20 }} />}
           </Card>
         </Col>
       </Row>
 
-      <Card size="small" title="风控事件日志" style={{ marginTop: 16 }} styles={{ body: { padding: 0 } }}>
+      {admin && <Card size="small" title="风控事件日志" style={{ marginTop: 16 }} styles={{ body: { padding: 0 } }}>
         <Table
           size="small"
           rowKey={(r) => r.id}
@@ -207,7 +215,7 @@ export default function Risk() {
             { title: '详情', dataIndex: 'detail_json', render: (v: string) => <Typography.Text style={{ fontSize: 12 }}>{v}</Typography.Text> },
           ]}
         />
-      </Card>
+      </Card>}
     </div>
   );
 }

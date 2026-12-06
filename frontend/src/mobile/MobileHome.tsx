@@ -6,7 +6,7 @@ import { useAppStore } from '../store/useAppStore';
 import { useMarketStore } from '../store/useMarketStore';
 import { getBrainStatus, getBrainHistory, getForecast } from '../api/endpoints';
 import { usePaperAccount } from './usePaperAccount';
-import { useBrowserSession } from '../api/session';
+import { isSignedIn, useBrowserSession } from '../api/session';
 import { metaFromId } from '../components/InstrumentSelect';
 import { MCard, MCardTitle, PnLText, MDialog, MButton, fmtBig, toast } from './shared';
 import { humanizeReason, fmtClockShort } from '../utils/format';
@@ -38,7 +38,7 @@ export default function MobileHome({ canOperate }: { canOperate: boolean }) {
   const liveChg = ticker?.open24h ? ((ticker.last - ticker.open24h) / ticker.open24h) * 100 : null;
   const [brain, setBrain] = useState<any>(null);
   const [history, setHistory] = useState<any[]>([]);
-  const canRead = useBrowserSession(s => s.role === 'operator' || s.role === 'paper_read');
+  const canRead = useBrowserSession(s => isSignedIn(s.role));
   const [paper] = usePaperAccount(canRead && venue === 'paper', 3000);
   const [startOpen, setStartOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -96,7 +96,7 @@ export default function MobileHome({ canOperate }: { canOperate: boolean }) {
     setBusy(true);
     try {
       const { startAutopilot } = await import('../api/endpoints');
-      await startAutopilot({ period: brain?.period || '1H' });
+      await startAutopilot();
       setAutopilotOn(true);
       setStartOpen(false);
     } catch (e: any) {

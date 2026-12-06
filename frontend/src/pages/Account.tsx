@@ -7,7 +7,6 @@ import {
 import { ReloadOutlined } from '@ant-design/icons';
 import { useNavigate } from 'react-router-dom';
 import RoundTripTable from '../components/RoundTripTable';
-import PaperCostNotice from '../components/PaperCostNotice';
 import { useBrowserSession } from '../api/session';
 import PaperForwardCheck from '../components/PaperForwardCheck';
 import { useAppStore } from '../store/useAppStore';
@@ -112,7 +111,7 @@ export default function Account() {
     <div>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
         <Typography.Text type="secondary">
-          {isPaper ? '本地模拟盘 · 虚拟 USDT · 真实行情与固定成本假设' : 'OKX 实盘账户 · 真实资金'}
+          {isPaper ? '本地模拟盘 · 虚拟 USDT · 真实行情' : 'OKX 实盘账户 · 真实资金'}
         </Typography.Text>
         <Space>
           <Button icon={<ReloadOutlined />} loading={loading} onClick={refresh}>刷新</Button>
@@ -129,7 +128,6 @@ export default function Account() {
         </Space>
       </div>
 
-      {isPaper && <PaperCostNotice model={paper?.cost_model} />}
       {isPaper && <PaperForwardCheck />}
 
       <Row gutter={16}>

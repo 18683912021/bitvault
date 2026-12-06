@@ -97,6 +97,7 @@ export default function InstrumentSelect({ value, onChange, switcher = false, si
 
   const switchWithConfirm = (id: string) => {
     const prev = sysInst;
+    const restoreType = () => setType(metaFromId(useAppStore.getState().instId).instType);
     if (id === prev) return;
     getBrainStatus()
       .then((st) => {
@@ -124,6 +125,7 @@ export default function InstrumentSelect({ value, onChange, switcher = false, si
           ),
           okText: '确认切换',
           cancelText: '取消',
+          onCancel: restoreType,
           onOk: async () => {
             setLoading(true);
             try {
@@ -132,6 +134,7 @@ export default function InstrumentSelect({ value, onChange, switcher = false, si
               setAutopilotOn(false);
               message.success(`已切换到 ${metaFromId(r.inst_id).label}，自动驾驶已刹车（请手动开启）`);
             } catch (e: any) {
+              restoreType();
               message.error('切换失败：' + (e?.message || '未知错误'));
             } finally {
               setLoading(false);
@@ -140,6 +143,7 @@ export default function InstrumentSelect({ value, onChange, switcher = false, si
         });
       })
       .catch(() => {
+        restoreType();
         message.error('读取驾驶状态失败，暂不能切换');
       });
   };
@@ -157,6 +161,7 @@ export default function InstrumentSelect({ value, onChange, switcher = false, si
         ]}
       />
       <Select
+        aria-label={switcher ? '驾驶币种' : '币种'}
         size={size}
         showSearch
         loading={loading}

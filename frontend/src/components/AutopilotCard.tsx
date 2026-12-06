@@ -9,10 +9,9 @@ import { useAppStore } from '../store/useAppStore';
 import { getBrainStatus, updateBrainConfig } from '../api/endpoints';
 import { fmtPx, fmtTime } from '../utils/format';
 import { tradingProductLabel } from '../utils/tradingProduct';
-import { useBrowserSession } from '../api/session';
+import { canControlDriving, useBrowserSession } from '../api/session';
 import { metaFromId } from './InstrumentSelect';
 import type { BrainStatus } from '../api/types';
-import PaperCostNotice from './PaperCostNotice';
 
 // 键与后端 factor_engine.classify_regime 的七态对齐（trend_up/trend_down/low_vol/high_vol/extreme/range/unknown）
 const REGIME_TXT: Record<string, { label: string; color: string }> = {
@@ -26,8 +25,8 @@ const REGIME_TXT: Record<string, { label: string; color: string }> = {
 };
 
 export default function AutopilotCard() {
-  const canOperate = useBrowserSession(s => s.role === 'operator');
   const venue = useAppStore((s) => s.venue);
+  const canOperate = useBrowserSession(s => canControlDriving(s.role, venue));
   const [st, setSt] = useState<BrainStatus | null>(null);
   const [switching, setSwitching] = useState(false);
 
@@ -64,7 +63,7 @@ export default function AutopilotCard() {
       onOk: async () => {
         setSwitching(true);
         try {
-          await updateBrainConfig({ mode: newMode, leverage: newLev });
+          await updateBrainConfig({ mode: newMode, leverage: newLev }, venue);
           setSt(await getBrainStatus());
         } finally { setSwitching(false); }
       },
@@ -174,7 +173,6 @@ export default function AutopilotCard() {
       </div>
 
       {/* 持仓详情（有仓位时展开） */}
-      {venue === 'paper' && st?.cost_model && <PaperCostNotice model={st.cost_model} />}
       {pos && (
         <div
           style={{

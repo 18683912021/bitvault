@@ -8,7 +8,8 @@ import {
 import { useAppStore } from '../store/useAppStore';
 import { useMarketStore } from '../store/useMarketStore';
 import { getBrainStatus, stopAutopilot, setVenue as apiSetVenue } from '../api/endpoints';
-import { useBrowserSession } from '../api/session';
+import { canControlDriving, canViewAccount, useBrowserSession } from '../api/session';
+import type { BrowserRole } from '../api/session';
 import { metaFromId } from '../components/InstrumentSelect';
 import { tradingProductLabel } from '../utils/tradingProduct';
 import { MSheet, MDialog, toast } from './shared';
@@ -18,6 +19,7 @@ import MobileMine from './MobileMine';
 import MobilePcHint from './MobilePcHint';
 import Orders from '../pages/Orders';
 import Account from '../pages/Account';
+import Risk from '../pages/Risk';
 import BrowserAccess from '../components/BrowserAccess';
 
 const TABS = [
@@ -26,19 +28,23 @@ const TABS = [
   { path: '/settings', label: '我的', icon: UserOutlined },
 ];
 
-function pageFor(path: string, canOperate: boolean, canReadAccount: boolean) {
-  if (path === '/') return <MobileHome canOperate={canOperate} />;
-  if (path === '/market') return <MobileInstruments canOperate={canOperate} />;
+function pageFor(path: string, role: BrowserRole, venue: string) {
+  const canDrive = canControlDriving(role, venue);
+  const canReadAccount = canViewAccount(role, venue);
+  if (path === '/') return <MobileHome canOperate={canDrive} />;
+  if (path === '/market') return <MobileInstruments canDrive={canDrive} />;
   if (path === '/orders' || path === '/account') return <div className="p-3">
     {canReadAccount ? (path === '/orders' ? <Orders /> : <Account />) : <BrowserAccess />}
   </div>;
-  if (path === '/settings') return <MobileMine canOperate={canOperate} />;
+  if (path === '/risk' && canReadAccount) return <div className="p-3"><Risk /></div>;
+  if (path === '/settings') return <MobileMine canDrive={canDrive} />;
   return <MobilePcHint />;
 }
 
-export default function MobileLayout({ canOperate }: { canOperate: boolean }) {
+export default function MobileLayout() {
   const nav = useNavigate();
   const role = useBrowserSession(s => s.role);
+  const canOperate = role === 'operator';
   const { pathname } = useLocation();
   const instId = useAppStore((s) => s.instId);
   const venue = useAppStore((s) => s.venue);
@@ -137,7 +143,7 @@ export default function MobileLayout({ canOperate }: { canOperate: boolean }) {
           </button>
           {/* 启停胶囊（呼吸灯） */}
           <button
-            disabled={!canOperate}
+            disabled={!canControlDriving(role, venue)}
             onClick={autopilotOn ? () => setBrakeOpen(true) : () => nav('/')}
             className={`h-8 px-3.5 rounded-full text-[12px] font-bold flex items-center gap-1.5 border transition-all ${
               autopilotOn
@@ -168,7 +174,7 @@ export default function MobileLayout({ canOperate }: { canOperate: boolean }) {
             正在重连实时推送，行情每 5 秒刷新
           </div>
         )}
-        {pageFor(pathname, canOperate, canOperate || (role === 'paper_read' && venue === 'paper'))}
+        {pageFor(pathname, role, venue)}
       </main>
 
       {/* 底部 TabBar（深色毛玻璃） */}

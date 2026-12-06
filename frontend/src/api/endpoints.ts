@@ -108,8 +108,8 @@ export const startAutopilot = (overrides?: { period?: string; min_confidence?: n
   api.post<{ ok: boolean; config: any }>('/brain/autopilot/start', overrides || {});
 export const stopAutopilot = () =>
   api.post<{ ok: boolean; config: any }>('/brain/autopilot/stop', undefined, { confirm: 'true' });
-export const updateBrainConfig = (body: Record<string, any>) =>
-  api.post<{ ok: boolean; config: any }>('/brain/config', body);
+export const updateBrainConfig = (body: Record<string, any>, expectedVenue?: 'paper' | 'okx') =>
+  api.post<{ ok: boolean; config: any }>('/brain/config', body, expectedVenue ? { venue: expectedVenue } : undefined);
 export const getBrainHistory = (limit = 20) =>
   api.get<BrainHistory[]>('/brain/history', { limit });
 

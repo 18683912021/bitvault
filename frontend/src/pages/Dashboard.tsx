@@ -6,7 +6,7 @@ import { ArrowUpOutlined, ArrowDownOutlined } from '@ant-design/icons';
 import { useNavigate } from 'react-router-dom';
 import AutopilotCard from '../components/AutopilotCard';
 import ForecastCard from '../components/ForecastCard';
-import { useBrowserSession } from '../api/session';
+import { canViewAccount, useBrowserSession } from '../api/session';
 import BrowserAccess from '../components/BrowserAccess';
 import DecisionFeed from '../components/DecisionFeed';
 import { useAppStore } from '../store/useAppStore';
@@ -31,7 +31,7 @@ export default function Dashboard() {
   const setTrades = useOrderStore((s) => s.setTrades);
   const [paper, setPaper] = useState<PaperAccount | null>(null);
 
-  const canRead = role === 'operator' || (role === 'paper_read' && venue === 'paper');
+  const canRead = canViewAccount(role, venue);
   useEffect(() => {
     if (!canRead) return;
     getTrades(20, venue).then(setTrades).catch(() => {});

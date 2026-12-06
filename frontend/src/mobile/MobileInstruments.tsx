@@ -2,13 +2,15 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useAppStore } from '../store/useAppStore';
 import { useMarketStore } from '../store/useMarketStore';
+import { useBrowserSession } from '../api/session';
 import { loadInstruments, metaFromId } from '../components/InstrumentSelect';
 import { getBrainStatus, getBrainHistory, setInstrument as apiSetInstrument, closePosition } from '../api/endpoints';
 import { MCard, MCardTitle, MSheet, MDialog, SideTag, PnLText, fmtBig, toast } from './shared';
 import { humanizeReason, fmtClockShort } from '../utils/format';
 import type { Instrument } from '../api/types';
 
-export default function MobileInstruments({ canOperate }: { canOperate: boolean }) {
+export default function MobileInstruments({ canDrive }: { canDrive: boolean }) {
+  const canOperate = useBrowserSession(s => s.role === 'operator');
   const sysInst = useAppStore((s) => s.instId);
   const setInstId = useAppStore((s) => s.setInstId);
   const setAutopilotOn = useAppStore((s) => s.setAutopilotOn);
@@ -118,8 +120,8 @@ export default function MobileInstruments({ canOperate }: { canOperate: boolean 
             </div>
           </div>
           <button
-            disabled={!canOperate || busy}
-            onClick={() => setPickerOpen(true)}
+            disabled={!canDrive || busy}
+            onClick={() => { setType(meta.instType); setKw(''); setPickerOpen(true); }}
             className="px-4 h-10 rounded-xl text-[13px] font-bold text-white bg-gradient-to-r from-[#3b82f6] to-[#8b5cf6] shadow-[0_0_16px_rgba(59,130,246,0.35)] active:opacity-80 disabled:opacity-50"
           >
             切换标的

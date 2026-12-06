@@ -5,7 +5,20 @@ import { useAppStore } from '../store/useAppStore';
 import { useOrderStore } from '../store/useOrderStore';
 import { useStrategyStore } from '../store/useStrategyStore';
 
-export type BrowserRole = 'loading' | 'guest' | 'pending' | 'paper_read' | 'operator';
+export type AccessRole = 'paper_read' | 'paper_control' | 'operator';
+export type BrowserRole = 'loading' | 'guest' | 'pending' | AccessRole;
+export const roleLabels: Record<AccessRole, string> = {
+  paper_read: '模拟盘只读', paper_control: '模拟盘驾驶', operator: '交易与管理',
+};
+export function isSignedIn(role: BrowserRole): role is AccessRole {
+  return role === 'paper_read' || role === 'paper_control' || role === 'operator';
+}
+export function canControlDriving(role: BrowserRole, venue: string): boolean {
+  return role === 'operator' || (role === 'paper_control' && venue === 'paper');
+}
+export function canViewAccount(role: BrowserRole, venue: string): boolean {
+  return role === 'operator' || (venue === 'paper' && isSignedIn(role));
+}
 interface BrowserSession { role: BrowserRole; expires_at?: number; code?: string }
 export const useBrowserSession = create<BrowserSession>(() => ({ role: 'loading' }));
 const CHANGE = 'bv_session_changed';
@@ -28,7 +41,7 @@ async function sessionRequest<T>(path: string, options: RequestInit = {}): Promi
 
 function publish(session: BrowserSession) {
   const previous = useBrowserSession.getState().role;
-  if ((previous === 'operator' || previous === 'paper_read') && previous !== session.role) {
+  if (isSignedIn(previous) && previous !== session.role) {
     useAccountStore.setState(useAccountStore.getInitialState());
     useOrderStore.setState(useOrderStore.getInitialState());
     useStrategyStore.setState(useStrategyStore.getInitialState());
@@ -78,7 +91,7 @@ export async function changeSession(action: 'pair' | 'logout') {
   localStorage.setItem(CHANGE, String(Date.now()));
 }
 
-export function approveBrowser(code: string, role: 'paper_read' | 'operator') {
+export function approveBrowser(code: string, role: AccessRole) {
   return sessionRequest('approve', { method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ code, role }) });
 }
@@ -103,8 +116,11 @@ export function useSessionSync() {
 export function canRequest(method: string, path: string, venue?: string): boolean {
   const role = useBrowserSession.getState().role;
   if (role === 'operator') return true;
+  if (method === 'POST' && canControlDriving(role, useAppStore.getState().venue)) {
+    return ['/instrument', '/brain/config', '/brain/autopilot/start', '/brain/autopilot/stop'].includes(path);
+  }
   if (method !== 'GET') return false;
   if (path.startsWith('/market/') || ['/status','/health','/instrument','/venue','/brain/status','/brain/history'].includes(path)) return true;
-  return role === 'paper_read' && (['/paper/account','/paper/forward-validation'].includes(path) ||
+  return isSignedIn(role) && (['/paper/account','/paper/forward-validation'].includes(path) ||
     (venue === 'paper' && ['/orders','/trades','/roundtrips'].includes(path)));
 }

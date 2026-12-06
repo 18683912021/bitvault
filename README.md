@@ -117,7 +117,7 @@ OKX API Key **不在环境变量或仓库中**：登录后在 设置 页面配�
 
 常用端点：`/health` `/status` `/instrument` `/venue` `/market/*` `/account/*` `/paper/*` `/brain/*` `/order/*` `/strategies/*` `/backtest/*` `/risk/*` `/roundtrips` `/audit-logs`。
 
-- PC 和 H5 使用同一个浏览器会话。新浏览器点击「登录此浏览器」，在已登录的管理设备「设置 → 授权其他浏览器」确认编号。默认权限是模拟盘只读，交易和账户管理需要显式选择管理权限。已有浏览器保存的有效令牌会自动换成会话并从本机存储移除。
+- PC 和 H5 使用同一个浏览器会话。新浏览器点击「登录此浏览器」，在已登录的管理设备「设置 → 授权其他浏览器」确认编号。默认权限是模拟盘只读。「模拟盘驾驶」可在模拟盘切换标的、杠杆、决策周期和启停自动驾驶，对应服务器授权参数 `--role paper_control`。实盘与账户管理需选择「交易与管理」。已有浏览器保存的有效令牌会自动换成会话并从本机存储移除。
 - 第一台设备可由服务器所有者在运行服务的 `backend` 目录执行 `.venv/bin/python -m app.api.browser_sessions 编号 --role operator` 确认。省略 `--role` 会授予模拟盘只读权限。编号有效期五分钟，会话有效期七天，可在设置退出。
 - 脚本继续使用 `Authorization: Bearer <BV_API_TOKEN>`。浏览器会话通过 HTTPS 的 HttpOnly Cookie 传输，写请求校验同源。私有 WebSocket 只接受管理权限。
 - 无令牌时白名单：`health/status/instrument/venue/…/market 公开只读`
