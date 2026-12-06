@@ -2,7 +2,8 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAppStore } from '../store/useAppStore';
-import { getBrainStatus, updateBrainConfig, getPaperAccount, resetPaperAccount, getStatus, killSwitch } from '../api/endpoints';
+import { getBrainStatus, updateBrainConfig, resetPaperAccount, getStatus, killSwitch } from '../api/endpoints';
+import { usePaperAccount } from './usePaperAccount';
 import { metaFromId } from '../components/InstrumentSelect';
 import { MCard, MCardTitle, MButton, MDialog, PnLText, toast } from './shared';
 import { tradingProductLabel } from '../utils/tradingProduct';
@@ -10,7 +11,7 @@ import PaperCostNotice from '../components/PaperCostNotice';
 import AccessTokenSetting from '../components/AccessTokenSetting';
 import PaperForwardCheck from '../components/PaperForwardCheck';
 
-export default function MobileMine() {
+export default function MobileMine({ hasToken }: { hasToken: boolean }) {
   const nav = useNavigate();
   const venue = useAppStore((s) => s.venue);
   const instId = useAppStore((s) => s.instId);
@@ -18,7 +19,7 @@ export default function MobileMine() {
   const wsConnected = useAppStore((s) => s.wsConnected);
   const [brain, setBrain] = useState<any>(null);
   const [sys, setSys] = useState<any>(null);
-  const [paper, setPaper] = useState<any>(null);
+  const [paper, setPaper] = usePaperAccount(hasToken && venue === 'paper', 5000);
   const [resetOpen, setResetOpen] = useState(false);
   const [killOpen, setKillOpen] = useState(false);
   const [modeConfirm, setModeConfirm] = useState<'normal' | 'sprint' | null>(null);
@@ -32,7 +33,6 @@ export default function MobileMine() {
         const [b, s] = await Promise.all([getBrainStatus(), getStatus()]);
         setBrain(b);
         setSys(s);
-        getPaperAccount().then(setPaper).catch(() => {});
       } catch { /* ignore */ }
     };
     poll();
@@ -59,8 +59,8 @@ export default function MobileMine() {
   const doReset = async () => {
     setBusy(true);
     try {
-      await resetPaperAccount(10000);
-      setPaper(await getPaperAccount());
+      const { account } = await resetPaperAccount(10000);
+      setPaper(account);
       toast('模拟盘已重置为 10,000 USDT');
     } catch (e: any) {
       toast('重置失败：' + (e?.message || ''), 'err');
@@ -90,8 +90,6 @@ export default function MobileMine() {
     { to: '/notifications', label: '通知中心', desc: '系统通知' },
   ];
 
-  const pnl = paper ? paper.equity - paper.initial : 0;
-
   return (
     <div className="space-y-3.5 p-3.5">
       <AccessTokenSetting />
@@ -100,25 +98,27 @@ export default function MobileMine() {
         <MCardTitle title={venue === 'paper' ? '模拟盘账户' : 'OKX 实盘账户'} extra={
           <span className="text-[11px] text-white/55">{venue === 'paper' ? '虚拟资金' : '真实资金'}</span>
         } />
-        <div className="flex items-end justify-between">
+        {paper ? <div className="flex items-end justify-between">
           <div>
             <div className="text-[11px] text-white/58">账户权益</div>
             <div className="text-[30px] font-bold tabular-nums">
-              <span className="text-[17px] text-white/50 font-medium">$</span>{(paper?.equity ?? 0).toFixed(2)}
+              <span className="text-[17px] text-white/50 font-medium">$</span>{paper.equity.toFixed(2)}
             </div>
           </div>
           <div className="text-right">
             <div className="text-[11px] text-white/58">累计盈亏</div>
-            <PnLText v={pnl} className="text-[18px] font-bold tabular-nums" />
+            <PnLText v={paper.equity - paper.initial} className="text-[18px] font-bold tabular-nums" />
           </div>
           <div className="text-right">
             <div className="text-[11px] text-white/58">持仓</div>
-            <div className="text-[18px] font-bold tabular-nums">{paper?.positions?.length ?? 0}<span className="text-[11px] text-white/58">个</span></div>
+            <div className="text-[18px] font-bold tabular-nums">{paper.positions.length}<span className="text-[11px] text-white/58">个</span></div>
           </div>
-        </div>
+        </div> : <span className="text-[13px] text-white/55">
+          {!hasToken ? '配置访问令牌后可查看账户资产' : venue === 'paper' ? '正在读取模拟账户…' : '实盘资产请在电脑端查看'}
+        </span>}
       </MCard>
 
-      {venue === 'paper' && <PaperForwardCheck />}
+      {hasToken && venue === 'paper' && <PaperForwardCheck />}
 
       {/* 驾驶模式 */}
       <MCard>
@@ -127,6 +127,7 @@ export default function MobileMine() {
         } />
         <div className="grid grid-cols-2 gap-3">
           <ModeBtn
+            disabled={!hasToken || busy}
             active={brain?.mode !== 'sprint'}
             title="稳健"
             lev={`${Math.min(2, brain?.leverage_cap ?? 2)}x`}
@@ -134,6 +135,7 @@ export default function MobileMine() {
             onClick={() => setModeConfirm('normal')}
           />
           <ModeBtn
+            disabled={!hasToken || busy}
             active={brain?.mode === 'sprint'}
             title="冲刺"
             lev={`${Math.min(10, brain?.leverage_cap ?? 10)}x`}
@@ -142,7 +144,7 @@ export default function MobileMine() {
           />
         </div>
         <p className="mt-3 text-[11px] text-white/50">杠杆调整保证金需求，下单金额由风险预算和单笔上限决定。</p>
-        {venue === 'paper' && <PaperCostNotice model={paper?.cost_model} dark />}
+        {venue === 'paper' && <PaperCostNotice model={brain?.cost_model ?? paper?.cost_model} dark />}
       </MCard>
 
       {/* 紧急制动 */}
@@ -153,7 +155,7 @@ export default function MobileMine() {
             <div className="text-[12px] text-white/58 mt-0.5">立即停机所有策略与开仓，仅允许减仓</div>
           </div>
           <button
-            disabled={busy}
+            disabled={!hasToken || busy}
             onClick={() => setKillOpen(true)}
             className="shrink-0 px-4 h-10 rounded-xl text-[13px] font-bold text-[#ff4d67] border border-[#ff4d67]/45 bg-[#ff4d67]/10"
           >
@@ -170,7 +172,7 @@ export default function MobileMine() {
         <InfoRow k="自动驾驶" v={brain?.enabled ? `运行中（${brain?.mode === 'sprint' ? '冲刺' : '稳健'} ${brain?.leverage}x · ${brain?.period}）` : '已刹车'} />
         <InfoRow k="执行通道" v={venue === 'okx' ? '实盘 · 真实资金' : '模拟 · 虚拟资金'} />
         <InfoRow k="OKX Key" v={hasKey ? `已连接（${sys?.env || '—'}）` : '未连接 · 请用 PC 端配置'} />
-        <InfoRow k="实时连接" v={wsConnected ? '正常' : '断开'} />
+        <InfoRow k="实时连接" v={!hasToken ? '公开行情' : wsConnected ? '正常' : '正在重连'} />
       </MCard>
 
       {/* 模拟盘重置 */}
@@ -181,6 +183,7 @@ export default function MobileMine() {
             <div className="text-[12px] text-white/58 mt-0.5">恢复为 10,000 USDT 初始资金</div>
           </div>
           <button
+            disabled={!hasToken || busy}
             className="shrink-0 px-4 h-10 rounded-xl text-[13px] font-medium text-white/75 border border-white/15 bg-white/[0.06]"
             onClick={() => setResetOpen(true)}
           >
@@ -239,11 +242,12 @@ export default function MobileMine() {
   );
 }
 
-function ModeBtn({ active, title, lev, desc, onClick }: {
-  active: boolean; title: string; lev: string; desc: string; onClick: () => void;
+function ModeBtn({ active, title, lev, desc, onClick, disabled }: {
+  active: boolean; title: string; lev: string; desc: string; onClick: () => void; disabled: boolean;
 }) {
   return (
     <button
+      disabled={disabled}
       onClick={onClick}
       className={`rounded-xl py-3 text-center border transition-all ${
         active

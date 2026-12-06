@@ -7,7 +7,8 @@ import {
 } from '@ant-design/icons';
 import { useAppStore } from '../store/useAppStore';
 import { useMarketStore } from '../store/useMarketStore';
-import { getBrainStatus, stopAutopilot, setVenue as apiSetVenue } from '../api/endpoints';
+import { getBrainStatus, getTicker, stopAutopilot, setVenue as apiSetVenue } from '../api/endpoints';
+import { tokenSource } from '../api/client';
 import { metaFromId } from '../components/InstrumentSelect';
 import { tradingProductLabel } from '../utils/tradingProduct';
 import { MSheet, MDialog, toast } from './shared';
@@ -22,14 +23,14 @@ const TABS = [
   { path: '/settings', label: '我的', icon: UserOutlined },
 ];
 
-function pageFor(path: string) {
-  if (path === '/') return <MobileHome />;
-  if (path === '/market' || path === '/orders' || path === '/account') return <MobileInstruments />;
-  if (path === '/settings') return <MobileMine />;
+function pageFor(path: string, hasToken: boolean) {
+  if (path === '/') return <MobileHome hasToken={hasToken} />;
+  if (path === '/market' || path === '/orders' || path === '/account') return <MobileInstruments hasToken={hasToken} />;
+  if (path === '/settings') return <MobileMine hasToken={hasToken} />;
   return <MobilePcHint />;
 }
 
-export default function MobileLayout() {
+export default function MobileLayout({ hasToken }: { hasToken: boolean }) {
   const nav = useNavigate();
   const { pathname } = useLocation();
   const instId = useAppStore((s) => s.instId);
@@ -46,6 +47,21 @@ export default function MobileLayout() {
   const hasKey = useAppStore((s) => s.hasKey);
   const setVenue = useAppStore((s) => s.setVenue);
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (wsConnected) return;
+    let active = true;
+    let timer: number;
+    const poll = async () => {
+      try {
+        const tick = await getTicker(instId);
+        if (active && tick.instId === instId) useMarketStore.getState().upsertTicker(tick);
+      } catch { /* 下一次刷新重试 */ }
+      if (active) timer = window.setTimeout(poll, 5000);
+    };
+    poll();
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [instId, wsConnected]);
 
   useEffect(() => {
     const poll = async () => {
@@ -119,6 +135,7 @@ export default function MobileLayout() {
         </button>
         <div className="flex items-center gap-2">
           <button
+            disabled={!hasToken}
             onClick={() => setVenueOpen(true)}
             className={`text-[11px] px-2 py-1 rounded-md border ${
               venue === 'okx' ? 'text-[#ff9eaa] border-[#ff4d67]/40 bg-[#ff4d67]/10' : 'text-[#7ba3ff] border-[#7ba3ff]/35 bg-[#3b82f6]/10'}`}
@@ -128,6 +145,7 @@ export default function MobileLayout() {
           </button>
           {/* 启停胶囊（呼吸灯） */}
           <button
+            disabled={!hasToken}
             onClick={autopilotOn ? () => setBrakeOpen(true) : () => nav('/')}
             className={`h-8 px-3.5 rounded-full text-[12px] font-bold flex items-center gap-1.5 border transition-all ${
               autopilotOn
@@ -147,12 +165,18 @@ export default function MobileLayout() {
             ⚠ 风控已熔断：{risk.halt_reason || '触发熔断'}（仅允许减仓），前往「我的 → 风控状态」查看
           </div>
         )}
-        {!wsConnected && (
-          <div className="mx-3 mt-2 rounded-xl px-3 py-2 text-[12px] bg-[#ff7a45]/10 border border-[#ff7a45]/30 text-[#ffb37f]">
-            实时连接断开，数据可能停滞（自动重连中…）
+        {!hasToken && pathname !== '/settings' && (
+          <div className="mx-3 mt-2 flex items-center justify-between gap-2 rounded-xl border border-white/10 px-3 py-2 text-[12px] text-white/70">
+            <span>{tokenSource() === 'none' ? '公开行情 · 账户功能需访问令牌' : '访问令牌已失效 · 当前显示公开行情'}</span>
+            <button className="shrink-0 text-[#8ab0ff]" onClick={() => nav('/settings')}>配置令牌</button>
           </div>
         )}
-        {pageFor(pathname)}
+        {hasToken && !wsConnected && (
+          <div className="mx-3 mt-2 rounded-xl px-3 py-2 text-[12px] bg-[#ff7a45]/10 border border-[#ff7a45]/30 text-[#ffb37f]">
+            正在重连实时推送，行情每 5 秒刷新
+          </div>
+        )}
+        {pageFor(pathname, hasToken)}
       </main>
 
       {/* 底部 TabBar（深色毛玻璃） */}

@@ -1,9 +1,12 @@
 import { message } from 'antd';
+import { useSyncExternalStore } from 'react';
 
 // 统一 fetch 封装：base = /api，错误 → antd message.error，含中文释义。
 // 注：使用静态 message API（antD 5）。main.tsx 已用 App 包裹，但 client 在 React 树外，
 // 此处仅用于错误提示，主题差异可忽略。
 const TOKEN_KEY = 'bv_api_token';
+const TOKEN_CHANGED = 'bitvault:token-changed';
+let rejectedToken = '';
 
 declare global {
   interface Window { __BV_TOKEN__?: string }
@@ -16,17 +19,45 @@ const BUILTIN_TOKEN =
   (typeof window !== 'undefined' ? window.__BV_TOKEN__ || '' : '') ||
   '';
 
-/** P0-1 鉴权：令牌来源 = 构建内置 > 手动配置(localStorage)。未配置时后端 fail-closed 401。 */
 export function getApiToken(): string {
-  return BUILTIN_TOKEN || localStorage.getItem(TOKEN_KEY) || '';
+  const token = localStorage.getItem(TOKEN_KEY) || BUILTIN_TOKEN;
+  return token === rejectedToken ? '' : token;
 }
 export function tokenSource(): 'builtin' | 'manual' | 'none' {
-  if (BUILTIN_TOKEN) return 'builtin';
-  return localStorage.getItem(TOKEN_KEY) ? 'manual' : 'none';
+  if (localStorage.getItem(TOKEN_KEY)) return 'manual';
+  return BUILTIN_TOKEN ? 'builtin' : 'none';
 }
 export function setApiToken(t: string) {
   if (t) localStorage.setItem(TOKEN_KEY, t.trim());
   else localStorage.removeItem(TOKEN_KEY);
+  rejectedToken = '';
+  window.dispatchEvent(new Event(TOKEN_CHANGED));
+}
+
+export function rejectApiToken(token: string) {
+  if (token && token === getApiToken()) {
+    rejectedToken = token;
+    window.dispatchEvent(new Event(TOKEN_CHANGED));
+  }
+}
+
+function subscribeToken(listener: () => void) {
+  const onStorage = (event: StorageEvent) => {
+    if (event.key === TOKEN_KEY || event.key === null) {
+      rejectedToken = '';
+      listener();
+    }
+  };
+  window.addEventListener(TOKEN_CHANGED, listener);
+  window.addEventListener('storage', onStorage);
+  return () => {
+    window.removeEventListener(TOKEN_CHANGED, listener);
+    window.removeEventListener('storage', onStorage);
+  };
+}
+
+export function useApiToken() {
+  return useSyncExternalStore(subscribeToken, getApiToken);
 }
 
 export function setAntdApp(_app: unknown) {
@@ -101,6 +132,11 @@ async function request<T>(method: string, path: string, opts?: {
       const detail =
         (data && (data.detail ?? data.error ?? data.msg)) ||
         `HTTP ${resp.status}`;
+      if (resp.status === 401 && token &&
+          (detail === '访问令牌无效' || String(detail).includes('服务端未配置 BV_API_TOKEN'))) {
+        rejectApiToken(token);
+        throw new ApiError(401, detail);
+      }
       // 若 detail 形如 "交易所拒绝下单 [code] msg"，提取 code 给中文释义
       const m = /\[(\w+)\]/.exec(String(detail));
       if (m) {

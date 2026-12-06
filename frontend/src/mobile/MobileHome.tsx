@@ -4,7 +4,8 @@ import { useNavigate } from 'react-router-dom';
 import { ArrowUpOutlined, ArrowDownOutlined, ThunderboltFilled, PauseCircleFilled } from '@ant-design/icons';
 import { useAppStore } from '../store/useAppStore';
 import { useMarketStore } from '../store/useMarketStore';
-import { getBrainStatus, getBrainHistory, getPaperAccount } from '../api/endpoints';
+import { getBrainStatus, getBrainHistory, getForecast } from '../api/endpoints';
+import { usePaperAccount } from './usePaperAccount';
 import { metaFromId } from '../components/InstrumentSelect';
 import { MCard, MCardTitle, PnLText, MDialog, MButton, fmtBig, toast } from './shared';
 import { humanizeReason, fmtClockShort } from '../utils/format';
@@ -22,20 +23,21 @@ const REGIME_CN: Record<string, string> = {
   low_vol: '低波动', high_vol: '高波动', extreme: '极端波动', unknown: '状态未知',
 };
 
-export default function MobileHome() {
+export default function MobileHome({ hasToken }: { hasToken: boolean }) {
   const nav = useNavigate();
   const venue = useAppStore((s) => s.venue);
   const instId = useAppStore((s) => s.instId);
   const autopilotOn = useAppStore((s) => s.autopilotOn);
   const setAutopilotOn = useAppStore((s) => s.setAutopilotOn);
-  const forecast = useMarketStore((s) => s.forecast);
+  const wsConnected = useAppStore((s) => s.wsConnected);
+  const forecast = useMarketStore((s) => s.forecast?.inst_id === instId ? s.forecast : null);
   // 所选币种实时价（OKX WS 推送，秒级同步）
   const ticker = useMarketStore((s) => s.tickers[instId]);
   const livePx = ticker?.last ?? 0;
   const liveChg = ticker?.open24h ? ((ticker.last - ticker.open24h) / ticker.open24h) * 100 : null;
   const [brain, setBrain] = useState<any>(null);
   const [history, setHistory] = useState<any[]>([]);
-  const [paper, setPaper] = useState<any>(null);
+  const [paper] = usePaperAccount(hasToken && venue === 'paper', 3000);
   const [startOpen, setStartOpen] = useState(false);
   const [busy, setBusy] = useState(false);
 
@@ -45,13 +47,27 @@ export default function MobileHome() {
         const b = await getBrainStatus();
         setBrain(b);
         setAutopilotOn(!!b.enabled);
-        if (venue === 'paper') getPaperAccount().then(setPaper).catch(() => {});
       } catch { /* ignore */ }
     };
     poll();
     const t = setInterval(poll, 3000);
     return () => clearInterval(t);
-  }, [venue, setAutopilotOn]);
+  }, [setAutopilotOn]);
+
+  useEffect(() => {
+    if (wsConnected) return;
+    let active = true;
+    let timer: number;
+    const poll = async () => {
+      try {
+        const value = await getForecast(instId);
+        if (active && value.inst_id === instId) useMarketStore.getState().setForecast(value);
+      } catch { /* 下一次刷新重试 */ }
+      if (active) timer = window.setTimeout(poll, 10000);
+    };
+    poll();
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [instId, wsConnected]);
 
   useEffect(() => {
     getBrainHistory(10).then((h) => {
@@ -71,9 +87,6 @@ export default function MobileHome() {
   const sug = forecast?.suggestion;
   const isLong = sug?.side === 'long';
   const isPaper = venue === 'paper';
-  const equity = isPaper ? (paper?.equity ?? 0) : 0;
-  const pnl = isPaper ? (paper ? paper.equity - paper.initial : 0) : 0;
-  const posCount = isPaper ? (paper?.positions?.length ?? 0) : (brain?.positions?.length ?? 0);
   const meta = metaFromId(instId);
   const running = autopilotOn && brain?.running;
 
@@ -139,7 +152,7 @@ export default function MobileHome() {
             </div>
           </div>
           <button
-            disabled={busy}
+            disabled={!hasToken || busy}
             onClick={() => (running ? setStartOpen(false) : setStartOpen(true))}
             className={`w-24 h-11 rounded-xl text-[14px] font-bold transition-all ${
               running
@@ -205,22 +218,24 @@ export default function MobileHome() {
         <MCardTitle title={isPaper ? '模拟盘资产' : '账户资产'} extra={
           <span className="text-[11px] text-white/55">{isPaper ? '虚拟资金' : 'OKX 实时'}</span>
         } />
-        <div className="flex items-end justify-between">
+        {paper ? <div className="flex items-end justify-between">
           <div>
             <div className="text-[11px] text-white/58">账户权益</div>
             <div className="text-[30px] font-bold tabular-nums tracking-tight">
-              <span className="text-[17px] text-white/50 font-medium">$</span>{equity.toFixed(2)}
+              <span className="text-[17px] text-white/50 font-medium">$</span>{paper.equity.toFixed(2)}
             </div>
           </div>
           <div className="text-right">
             <div className="text-[11px] text-white/58">累计盈亏</div>
-            <PnLText v={pnl} className="text-[20px] font-bold tabular-nums" />
+            <PnLText v={paper.equity - paper.initial} className="text-[20px] font-bold tabular-nums" />
           </div>
           <div className="text-right">
             <div className="text-[11px] text-white/58">持仓</div>
-            <div className="text-[20px] font-bold tabular-nums">{posCount}<span className="text-[12px] text-white/58 font-medium ml-0.5">个</span></div>
+            <div className="text-[20px] font-bold tabular-nums">{paper.positions.length}<span className="text-[12px] text-white/58 font-medium ml-0.5">个</span></div>
           </div>
-        </div>
+        </div> : <span className="text-[13px] text-white/55">
+          {!hasToken ? '配置访问令牌后可查看账户资产' : isPaper ? '正在读取模拟账户…' : '实盘资产请在电脑端查看'}
+        </span>}
       </MCard>
 
       {/* ===== 最近决策 ===== */}

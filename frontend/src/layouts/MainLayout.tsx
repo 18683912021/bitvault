@@ -13,6 +13,7 @@ import MobileLayout from '../mobile/MobileLayout';
 import { useAppStore } from '../store/useAppStore';
 import { useBitVaultWS } from '../ws/useBitVaultWS';
 import { getStatus, getNotifications } from '../api/endpoints';
+import { getApiToken, useApiToken } from '../api/client';
 import { fmtTime } from '../utils/format';
 
 const { Header, Sider, Content } = Layout;
@@ -38,7 +39,8 @@ export default function MainLayout() {
   const setInstId = useAppStore((s) => s.setInstId);
   const setNotifications = useAppStore((s) => s.setNotifications);
   const isMobile = useIsMobile();
-  useBitVaultWS();
+  const apiToken = useApiToken();
+  useBitVaultWS(apiToken);
 
   // 初始拉一次状态 + 通知（WS 连接后会增量更新）
   // 注意：必须放在移动端分支之前执行——H5 依赖这里同步 hasKey/venue/inst_id，
@@ -53,19 +55,32 @@ export default function MainLayout() {
         if (st.venue) setVenue(st.venue);   // 同步后端系统级模式（paper/okx）
         if (st.inst_id) setInstId(st.inst_id);   // 同步驾驶标的（币种+合约/现货）
       } catch { /* ignore */ }
-      try {
-        const ns = await getNotifications(50);
-        setNotifications(ns);
-      } catch { /* ignore */ }
     };
     poll();
     const t = setInterval(poll, 10000);
     return () => clearInterval(t);
-  }, [setEnv, setHasKey, setRisk, setVenue, setInstId, setNotifications]);
+  }, [setEnv, setHasKey, setRisk, setVenue, setInstId]);
+
+  useEffect(() => {
+    if (!apiToken) {
+      setNotifications([]);
+      return;
+    }
+    let active = true;
+    const poll = async () => {
+      try {
+        const ns = await getNotifications(50);
+        if (active && getApiToken() === apiToken) setNotifications(ns);
+      } catch { /* 表单负责恢复失效令牌 */ }
+    };
+    poll();
+    const t = window.setInterval(poll, 10000);
+    return () => { active = false; window.clearInterval(t); };
+  }, [apiToken, setNotifications]);
 
   // 移动端（H5）：独立信息架构与交互层（顶部驾驶条 + 底部 TabBar），PC 布局不受影响。
   if (isMobile) {
-    return <MobileLayout />;
+    return <MobileLayout hasToken={!!apiToken} />;
   }
 
   // 顶部保持中性简洁：自动驾驶跟随系统级模式（顶栏 Switch + 彩色徽章 + 模式切换）
@@ -127,7 +142,7 @@ export default function MainLayout() {
               {wsConnected ? (
                 <><WifiOutlined /> 已连接</>
               ) : (
-                <><DisconnectOutlined /> 连接中…</>
+                <><DisconnectOutlined /> {apiToken ? '连接中…' : '公开浏览'}</>
               )}
             </Typography.Text>
           </Space>

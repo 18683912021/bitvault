@@ -1,12 +1,13 @@
 import { useState } from 'react';
 import { Button, Card, Input, Space, message } from 'antd';
-import { setApiToken, tokenSource } from '../api/client';
+import { setApiToken, tokenSource, useApiToken } from '../api/client';
 
 export default function AccessTokenSetting() {
   const [value, setValue] = useState('');
   const [busy, setBusy] = useState(false);
   const source = tokenSource();
-  if (source === 'builtin') return null;
+  const token = useApiToken();
+  if (source === 'builtin' && token) return null;
 
   const save = async () => {
     const token = value.trim();
@@ -19,7 +20,8 @@ export default function AccessTokenSetting() {
         return;
       }
       setApiToken(token);
-      window.location.reload();
+      setValue('');
+      message.success('服务访问令牌已保存');
     } catch {
       message.error('无法连接服务');
     } finally {

@@ -1,6 +1,6 @@
-import { useEffect, useRef } from 'react';
+import { useEffect } from 'react';
 import type { WsMessage, WsSnapshot } from '../api/types';
-import { getApiToken } from '../api/client';
+import { rejectApiToken } from '../api/client';
 import { useAppStore } from '../store/useAppStore';
 import { useMarketStore } from '../store/useMarketStore';
 import { useAccountStore } from '../store/useAccountStore';
@@ -8,25 +8,27 @@ import { useOrderStore } from '../store/useOrderStore';
 import { useStrategyStore } from '../store/useStrategyStore';
 
 // 单条 /ws 连接：连接即收 snapshot，随后按 topic 分发到各 store；断线指数退避重连。
-export function useBitVaultWS() {
-  const wsRef = useRef<WebSocket | null>(null);
-  const backoff = useRef(1);
-
+export function useBitVaultWS(token: string) {
   useEffect(() => {
+    if (!token) return;
+    let stopped = false;
+    let delay = 1000;
+    let retry: number | undefined;
+    let socket: WebSocket;
     const connect = () => {
+      if (stopped) return;
       const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-      // P1-2：WebSocket 连接携带 token（与 HTTP Bearer 同源）
-      const token = getApiToken();
-      const tokenParam = token ? `?token=${encodeURIComponent(token)}` : '';
-      const ws = new WebSocket(`${proto}://${location.host}/ws${tokenParam}`);
-      wsRef.current = ws;
+      const ws = new WebSocket(`${proto}://${location.host}/ws?token=${encodeURIComponent(token)}`);
+      socket = ws;
 
       ws.onopen = () => {
-        backoff.current = 1;
+        if (stopped) return;
+        delay = 1000;
         useAppStore.getState().setWsConnected(true);
       };
 
       ws.onmessage = (ev) => {
+        if (stopped) return;
         try {
           const msg: WsMessage = JSON.parse(ev.data);
           route(msg);
@@ -35,10 +37,15 @@ export function useBitVaultWS() {
         }
       };
 
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
+        if (stopped) return;
         useAppStore.getState().setWsConnected(false);
-        setTimeout(connect, Math.min(backoff.current, 30) * 1000);
-        backoff.current = Math.min(backoff.current * 2, 30);
+        if (ev.code === 4001) {
+          rejectApiToken(token);
+          return;
+        }
+        retry = window.setTimeout(connect, delay);
+        delay = Math.min(delay * 2, 30000);
       };
 
       ws.onerror = () => {
@@ -47,10 +54,12 @@ export function useBitVaultWS() {
     };
     connect();
     return () => {
-      try { wsRef.current?.close(); } catch { /* ignore */ }
+      stopped = true;
+      window.clearTimeout(retry);
+      socket.close();
+      useAppStore.getState().setWsConnected(false);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [token]);
 }
 
 function route(msg: WsMessage) {

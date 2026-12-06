@@ -10,8 +10,10 @@ import { getStatus, getPaperAccount, resetPaperAccount,
 import { fmtTime } from '../utils/format';
 import type { PaperAccount } from '../api/types';
 import AccessTokenSetting from '../components/AccessTokenSetting';
+import { useApiToken } from '../api/client';
 
 export default function Settings() {
+  const apiToken = useApiToken();
   const setEnv = useAppStore((s) => s.setEnv);
   const setHasKey = useAppStore((s) => s.setHasKey);
   const setRisk = useAppStore((s) => s.setRisk);
@@ -50,11 +52,12 @@ export default function Settings() {
 
   useEffect(() => {
     refresh();
+    if (!apiToken) return;
     loadPaper();
     loadKeys();
     const t = setInterval(loadPaper, 5000);
     return () => clearInterval(t);
-  }, [refresh, loadPaper, loadKeys]);
+  }, [apiToken, refresh, loadPaper, loadKeys]);
 
   const buildForm = (): ApiKeyIn | null => {
     if (!kName.trim()) { message.warning('请填写名称'); return null; }
@@ -110,6 +113,7 @@ export default function Settings() {
     });
   };
 
+  if (!apiToken) return <AccessTokenSetting />;
   return (
     <div>
       <AccessTokenSetting />
