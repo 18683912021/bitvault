@@ -13,9 +13,10 @@ import MobileLayout from '../mobile/MobileLayout';
 import { useAppStore } from '../store/useAppStore';
 import { useBitVaultWS } from '../ws/useBitVaultWS';
 import { getStatus, getNotifications, getTicker } from '../api/endpoints';
-import { canControlDriving, canViewAccount, isSignedIn, useBrowserSession, useSessionSync } from '../api/session';
-import BrowserAccess from '../components/BrowserAccess';
 import { useMarketStore } from '../store/useMarketStore';
+import { useAccountStore } from '../store/useAccountStore';
+import { useOrderStore } from '../store/useOrderStore';
+import { useStrategyStore } from '../store/useStrategyStore';
 import { fmtTime } from '../utils/format';
 
 const { Header, Sider, Content } = Layout;
@@ -34,20 +35,17 @@ export default function MainLayout() {
   const { token } = theme.useToken();
   const wsConnected = useAppStore((s) => s.wsConnected);
   const unread = useAppStore((s) => s.unread);
+  const canOperate = useAppStore((s) => s.canOperate);
   const setEnv = useAppStore((s) => s.setEnv);
+  const setCanOperate = useAppStore((s) => s.setCanOperate);
   const setHasKey = useAppStore((s) => s.setHasKey);
   const setRisk = useAppStore((s) => s.setRisk);
   const setVenue = useAppStore((s) => s.setVenue);
   const setInstId = useAppStore((s) => s.setInstId);
   const setNotifications = useAppStore((s) => s.setNotifications);
   const isMobile = useIsMobile();
-  useSessionSync();
-  const role = useBrowserSession(s => s.role);
-  const canOperate = role === 'operator';
   const instId = useAppStore(s => s.instId);
-  const venue = useAppStore(s => s.venue);
-  const canDrive = canControlDriving(role, venue);
-  useBitVaultWS(canOperate);
+  useBitVaultWS(canOperate === true);
 
   useEffect(() => {
     if (wsConnected) return;
@@ -76,34 +74,33 @@ export default function MainLayout() {
         setRisk(st.risk);
         if (st.venue) setVenue(st.venue);   // 同步后端系统级模式（paper/okx）
         if (st.inst_id) setInstId(st.inst_id);   // 同步驾驶标的（币种+合约/现货）
+        setCanOperate(st.can_operate === true);
       } catch { /* ignore */ }
     };
     poll();
     const t = setInterval(poll, 10000);
     return () => clearInterval(t);
-  }, [setEnv, setHasKey, setRisk, setVenue, setInstId]);
+  }, [setEnv, setHasKey, setRisk, setVenue, setInstId, setCanOperate]);
 
   useEffect(() => {
     if (!canOperate) {
       setNotifications([]);
+      useAccountStore.setState(useAccountStore.getInitialState());
+      useOrderStore.setState(useOrderStore.getInitialState());
+      useStrategyStore.setState(useStrategyStore.getInitialState());
       return;
     }
     let active = true;
     const poll = async () => {
       try {
         const ns = await getNotifications(50);
-        if (active && useBrowserSession.getState().role === 'operator') setNotifications(ns);
-      } catch { /* 表单负责恢复失效令牌 */ }
+        if (active && useAppStore.getState().canOperate) setNotifications(ns);
+      } catch { /* 下一次刷新重试 */ }
     };
     poll();
     const t = window.setInterval(poll, 10000);
     return () => { active = false; window.clearInterval(t); };
   }, [canOperate, setNotifications]);
-
-  const settingsPage = loc.pathname === '/settings';
-  if (settingsPage && new URLSearchParams(loc.search).get('access') === '1') {
-    return <BrowserAccess manage />;
-  }
 
   // 移动端（H5）：独立信息架构与交互层（顶部驾驶条 + 底部 TabBar），PC 布局不受影响。
   if (isMobile) {
@@ -111,8 +108,7 @@ export default function MainLayout() {
   }
 
   const publicPage = ['/', '/market'].includes(loc.pathname);
-  const paperPage = canViewAccount(role, venue) && ['/orders', '/account', '/risk'].includes(loc.pathname);
-  const showPage = publicPage || canOperate || paperPage || (settingsPage && isSignedIn(role));
+  const showPage = publicPage || canOperate;
   // 顶部保持中性简洁：自动驾驶跟随系统级模式（顶栏 Switch + 彩色徽章 + 模式切换）
 
   return (
@@ -177,8 +173,8 @@ export default function MainLayout() {
             </Typography.Text>
           </Space>
           <Space size="middle">
-            {canDrive && <HeaderControl canSwitchVenue={canOperate} />}
             {canOperate && <>
+            <HeaderControl />
             <Badge
               count={unread}
               size="small"
@@ -195,7 +191,7 @@ export default function MainLayout() {
           </Space>
         </Header>
         <Content style={{ margin: 16, padding: 16, background: token.colorBgContainer, borderRadius: 8, minHeight: 'auto' }}>
-          {showPage ? <Outlet key={role} /> : <BrowserAccess />}
+          {showPage ? <Outlet /> : canOperate === false && <Typography.Text type="secondary">当前网络仅可查看公开行情。</Typography.Text>}
         </Content>
         <Layout.Footer style={{ textAlign: 'center', color: '#999', fontSize: 12 }}>
           BitVault · BTC 量化交易操作系统 · {fmtTime(Date.now())}

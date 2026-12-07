@@ -3,6 +3,7 @@ import type { Env, RiskStatus, Notification } from '../api/types';
 
 interface AppState {
   env: Env;
+  canOperate: boolean | null;
   hasKey: boolean;
   wsConnected: boolean;
   risk: RiskStatus | null;
@@ -12,6 +13,7 @@ interface AppState {
   instId: string;                  // 当前驾驶标的（币种+合约/现货，如 BTC-USDT / BTC-USDT-SWAP）
   autopilotOn: boolean;            // 全局 autopilot 运行状态（顶栏开关同步）
   setEnv: (e: Env) => void;
+  setCanOperate: (available: boolean) => void;
   setHasKey: (b: boolean) => void;
   setWsConnected: (b: boolean) => void;
   setRisk: (r: RiskStatus) => void;
@@ -24,6 +26,7 @@ interface AppState {
 
 export const useAppStore = create<AppState>((set) => ({
   env: 'none',
+  canOperate: null,
   hasKey: false,
   wsConnected: false,
   risk: null,
@@ -33,6 +36,7 @@ export const useAppStore = create<AppState>((set) => ({
   instId: 'BTC-USDT',
   autopilotOn: false,
   setEnv: (e) => set({ env: e }),
+  setCanOperate: (available) => set({ canOperate: available }),
   setHasKey: (b) => set({ hasKey: b }),
   setWsConnected: (b) => set({ wsConnected: b }),
   setRisk: (r) => set({ risk: r }),

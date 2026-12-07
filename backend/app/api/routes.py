@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from app import config, db
-from app.api.browser_sessions import PAPER_DRIVING_FIELDS
+from app.api.auth import browser_can_operate
 from app.brain.signal_engine import strategy_modes_for
 from app.core import security
 from app.exchange.okx_client import OkxApiError
@@ -24,29 +24,6 @@ router = APIRouter(prefix="/api")
 
 def svc(request: Request):
     return request.app.state.svc
-
-
-def driving_service(request: Request, body: dict | None = None):
-    s = svc(request)
-    if not getattr(getattr(request, "state", None), "paper_control", False):
-        return s
-    # Check at the point of use, after FastAPI reads the body. The owner may
-    # have switched venues since the middleware authenticated this request.
-    if s.venue != "paper":
-        raise HTTPException(403, "当前为实盘，模拟盘驾驶权限不可操作")
-    fields = body or {}
-    if fields.keys() - PAPER_DRIVING_FIELDS[request.url.path] - {"confirm"}:
-        raise HTTPException(403, "此设置超出模拟盘驾驶权限")
-    if "inst_id" in fields and not isinstance(fields["inst_id"], str):
-        raise HTTPException(400, "驾驶标的无效")
-    if "mode" in fields and fields["mode"] not in ("normal", "sprint"):
-        raise HTTPException(400, "驾驶模式无效")
-    if "leverage" in fields and (type(fields["leverage"]) is not int or
-                                 not 1 <= fields["leverage"] <= s.risk.lever_cap):
-        raise HTTPException(400, f"杠杆倍数需为 1 至 {s.risk.lever_cap} 的整数")
-    if "period" in fields and not isinstance(fields["period"], str):
-        raise HTTPException(400, "决策周期无效")
-    return s
 
 
 # ================= 健康 =================
@@ -105,6 +82,7 @@ async def health(request: Request):
 async def status(request: Request):
     s = svc(request)
     return {
+        "can_operate": browser_can_operate(request),
         "env": s.env,
         "has_key": s.has_key(),
         "venue": s.venue,
@@ -148,7 +126,7 @@ async def get_instrument(request: Request):
 async def set_instrument_route(request: Request, body: dict):
     """切换驾驶标的（币种+合约/现货）。
     安全语义：旧标的存在仓继续托管（止盈止损生效）；切换后 autopilot 自动刹车，需人工开启。"""
-    s = driving_service(request, body)
+    s = svc(request)
     want = (body or {}).get("inst_id", "")
     if not want or not s.data.is_supported(want):
         raise HTTPException(400, f"标的 {want} 不在已同步的 OKX 支持集内（暂不支持）")
@@ -441,7 +419,7 @@ def _validate_strategy_mode(mode: str | None, venue: str) -> None:
 
 @router.post("/brain/autopilot/start")
 async def autopilot_start(request: Request, body: dict | None = None):
-    s = driving_service(request, body)
+    s = svc(request)
     if not s.brain:
         raise HTTPException(400, "决策大脑未就绪")
     overrides = body or {}
@@ -453,7 +431,7 @@ async def autopilot_start(request: Request, body: dict | None = None):
 
 @router.post("/brain/autopilot/stop")
 async def autopilot_stop(request: Request):
-    s = driving_service(request)
+    s = svc(request)
     if not s.brain:
         raise HTTPException(400, "决策大脑未就绪")
     cfg = s.brain.disable()
@@ -468,7 +446,7 @@ async def autopilot_stop(request: Request):
 @router.post("/brain/config")
 async def brain_update_config(request: Request, body: dict, venue: str | None = None):
     """更新 autopilot 配置（mode/leverage 等）。按当前 venue 独立存储。"""
-    s = driving_service(request, body)
+    s = svc(request)
     if venue is not None and venue != s.venue:
         raise HTTPException(409, "交易模式已切换，请重新确认配置")
     if not s.brain:

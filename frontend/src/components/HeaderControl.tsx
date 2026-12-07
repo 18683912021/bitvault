@@ -6,9 +6,8 @@ import { ThunderboltOutlined, ExperimentOutlined, FireFilled } from '@ant-design
 import { useAppStore } from '../store/useAppStore';
 import { getBrainStatus, startAutopilot, stopAutopilot, setVenue as apiSetVenue } from '../api/endpoints';
 import InstrumentSelect from './InstrumentSelect';
-import { tradingProductLabel } from '../utils/tradingProduct';
 
-export default function HeaderControl({ canSwitchVenue }: { canSwitchVenue: boolean }) {
+export default function HeaderControl() {
   const { message } = App.useApp();
   const autopilotOn = useAppStore((s) => s.autopilotOn);
   const setAutopilotOn = useAppStore((s) => s.setAutopilotOn);
@@ -67,9 +66,9 @@ export default function HeaderControl({ canSwitchVenue }: { canSwitchVenue: bool
       if (r.fallback) {
         message.warning('实盘未就绪，已留在模拟模式');
       } else if (r.venue === 'okx') {
-        message.success(`已切换到实盘模式 · 真实资金（自动驾驶：${s.enabled ? '运行中' : '已刹车'} · ${tradingProductLabel(s.inst_id, s.leverage)} ${s.leverage}x）`);
+        message.success(`已切换到实盘模式 · 真实资金（自动驾驶：${s.enabled ? '运行中' : '已刹车'} · ${s.mode === 'sprint' ? '冲刺' : '稳健'} ${s.leverage}x）`);
       } else {
-        message.success(`已切换到模拟模式 · 虚拟资金（自动驾驶：${s.enabled ? '运行中' : '已刹车'} · ${tradingProductLabel(s.inst_id, s.leverage)} ${s.leverage}x）`);
+        message.success(`已切换到模拟模式 · 虚拟资金（自动驾驶：${s.enabled ? '运行中' : '已刹车'} · ${s.mode === 'sprint' ? '冲刺' : '稳健'} ${s.leverage}x）`);
       }
     } catch (e: any) {
       message.error('切换失败：' + (e?.message || '未知错误'));
@@ -80,7 +79,7 @@ export default function HeaderControl({ canSwitchVenue }: { canSwitchVenue: bool
 
   const apTooltip = venue === 'okx'
     ? '自动驾驶在实盘运行：用真实资金按规则下单（踩油门就走、踩刹车就停）'
-    : '自动驾驶在模拟盘运行：虚拟资金、真实行情和固定交易成本；借币利息与资金费未计入';
+    : '自动驾驶在模拟盘运行，使用虚拟资金和真实行情';
 
   return (
     <Space size="middle" align="center">
@@ -116,7 +115,7 @@ export default function HeaderControl({ canSwitchVenue }: { canSwitchVenue: bool
       )}
 
       {/* 模式切换器 */}
-      {canSwitchVenue && <Segmented
+      <Segmented
         size="small"
         disabled={switching}
         value={venue}
@@ -125,7 +124,7 @@ export default function HeaderControl({ canSwitchVenue }: { canSwitchVenue: bool
           { label: '模拟', value: 'paper' },
           { label: '实盘', value: 'okx' },
         ]}
-      />}
+      />
     </Space>
   );
 }

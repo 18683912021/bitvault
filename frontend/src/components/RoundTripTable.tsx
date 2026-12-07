@@ -29,7 +29,7 @@ export default function RoundTripTable({ venue, pageSize = 10 }: { venue: 'paper
   const refresh = useCallback(async () => {
     setLoading(true);
     try { setData(await getRoundtrips(venue, 200)); }
-    catch { /* Service and session errors are handled by the client. */ }
+    catch { /* The API client reports request errors. */ }
     finally { setLoading(false); }
   }, [venue]);
 

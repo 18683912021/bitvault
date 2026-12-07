@@ -40,19 +40,6 @@ export interface PaperAccount {
   cost_model?: PaperCostModel;
 }
 
-export interface PaperForwardValidation {
-  state: 'not_started' | 'awaiting_fills' | 'open' | 'verified' | 'mismatch' | 'incomplete' | 'account_reset';
-  baseline?: { started_at: number; opening_cash: number };
-  fill_count?: number;
-  closed_rounds?: number;
-  realized_gross?: number | null;
-  opening_fees?: number | null;
-  closing_fees?: number | null;
-  net_pnl?: number | null;
-  flat_cash_change?: number | null;
-  difference?: number | null;
-}
-
 // ---------- 决策大脑 ----------
 export interface ManagedPos {
   inst_id: string;
@@ -414,6 +401,7 @@ export interface AuditLog {
 }
 
 export interface SystemStatus {
+  can_operate: boolean;
   env: Env;
   has_key: boolean;
   venue: 'paper' | 'okx';

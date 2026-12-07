@@ -1,5 +1,5 @@
 import { message } from 'antd';
-import { canRequest, isSignedIn, sessionExpired, useBrowserSession } from './session';
+import { useAppStore } from '../store/useAppStore';
 
 // 统一 fetch 封装：base = /api，错误 → antd message.error，含中文释义。
 // 注：使用静态 message API（antD 5）。main.tsx 已用 App 包裹，但 client 在 React 树外，
@@ -50,11 +50,7 @@ async function request<T>(method: string, path: string, opts?: {
     }
     url += '?' + usp.toString();
   }
-  if (!canRequest(method, path, query?.venue)) {
-    throw new ApiError(403, '请使用有权限的浏览器登录');
-  }
-  const role = useBrowserSession.getState().role;
-  const init: RequestInit = { method, credentials: 'same-origin', headers: { 'X-BitVault-Browser': '1' } };
+  const init: RequestInit = { method, headers: { 'X-BitVault-Browser': '1' } };
   // 高风险写操作需要 confirm=true（后端 middleware 校验；前端已有人工确认弹窗）
   if (method !== 'GET' && body !== undefined && typeof body === 'object' && !Array.isArray(body)) {
     init.headers = { 'Content-Type': 'application/json', ...init.headers };
@@ -77,10 +73,7 @@ async function request<T>(method: string, path: string, opts?: {
       const detail =
         (data && (data.detail ?? data.error ?? data.msg)) ||
         `HTTP ${resp.status}`;
-      if (resp.status === 401 && isSignedIn(role)) {
-        if (role === useBrowserSession.getState().role) sessionExpired();
-        throw new ApiError(401, '登录已过期，请重新登录');
-      }
+      if (resp.status === 401) useAppStore.getState().setCanOperate(false);
       // 若 detail 形如 "交易所拒绝下单 [code] msg"，提取 code 给中文释义
       const m = /\[(\w+)\]/.exec(String(detail));
       if (m) {
@@ -91,7 +84,6 @@ async function request<T>(method: string, path: string, opts?: {
       }
       throw new ApiError(resp.status, String(detail));
     }
-    if (!canRequest(method, path, query?.venue)) throw new ApiError(403, '浏览器登录状态已变化');
     return data as T;
   } catch (e) {
     if (e instanceof ApiError) throw e;

@@ -14,7 +14,6 @@ from app import config, db
 from app.account.account_service import AccountService
 from app.api import routes, ws as ws_routes
 from app.api.auth import auth_middleware
-from app.api import browser_sessions
 from app.brain.autopilot import Autopilot
 from app.core import event_bus, security
 from app.exchange.okx_client import OkxClient
@@ -341,12 +340,11 @@ async def _lifespan(app: FastAPI):
 
 app = FastAPI(title="BitVault", lifespan=_lifespan)
 
-# P0-1：全站 API 鉴权（Bearer Token + 高风险 confirm）；公开只读名单在 app/api/auth.py
+# 私有接口访问和高风险操作确认由 app/api/auth.py 处理。
 app.middleware("http")(auth_middleware)
 
 if not config.API_TOKEN:
-    log.warning("未配置 BV_API_TOKEN：交易/敏感 API 全部禁用（fail-closed），仅公开只读接口可用。"
-                "生产部署请设置环境变量。")
+    log.warning("未配置 BV_API_TOKEN，脚本凭令牌访问的入口已禁用。")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=config.ALLOWED_ORIGINS,
@@ -354,7 +352,6 @@ app.add_middleware(
     allow_headers=["Authorization", "Content-Type"],
 )
 app.include_router(routes.router)
-app.include_router(browser_sessions.router)
 app.include_router(ws_routes.router)
 
 if os.path.isdir(config.FRONTEND_DIST):

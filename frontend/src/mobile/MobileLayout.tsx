@@ -8,10 +8,7 @@ import {
 import { useAppStore } from '../store/useAppStore';
 import { useMarketStore } from '../store/useMarketStore';
 import { getBrainStatus, stopAutopilot, setVenue as apiSetVenue } from '../api/endpoints';
-import { canControlDriving, useBrowserSession } from '../api/session';
-import type { BrowserRole } from '../api/session';
 import { metaFromId } from '../components/InstrumentSelect';
-import { tradingProductLabel } from '../utils/tradingProduct';
 import { MSheet, MDialog, toast } from './shared';
 import MobileHome from './MobileHome';
 import MobileInstruments from './MobileInstruments';
@@ -24,18 +21,16 @@ const TABS = [
   { path: '/settings', label: '我的', icon: UserOutlined },
 ];
 
-function pageFor(path: string, role: BrowserRole, venue: string) {
-  const canDrive = canControlDriving(role, venue);
-  if (path === '/') return <MobileHome canOperate={canDrive} />;
-  if (path === '/market' || path === '/orders' || path === '/account') return <MobileInstruments canDrive={canDrive} />;
-  if (path === '/settings') return <MobileMine canDrive={canDrive} />;
+function pageFor(path: string) {
+  if (path === '/') return <MobileHome />;
+  if (path === '/market' || path === '/orders' || path === '/account') return <MobileInstruments />;
+  if (path === '/settings') return <MobileMine />;
   return <MobilePcHint />;
 }
 
 export default function MobileLayout() {
   const nav = useNavigate();
-  const role = useBrowserSession(s => s.role);
-  const canOperate = role === 'operator';
+  const canOperate = useAppStore(s => s.canOperate);
   const { pathname } = useLocation();
   const instId = useAppStore((s) => s.instId);
   const venue = useAppStore((s) => s.venue);
@@ -114,7 +109,7 @@ export default function MobileLayout() {
         <button className="flex items-center gap-2" onClick={() => nav('/market')}>
           <span className="text-[16px] font-bold tracking-wide">{meta.label}</span>
           <span className="text-[11px] text-white/55 border border-white/15 rounded px-1.5 py-0.5">
-            {tradingProductLabel(instId, st?.leverage ?? 1)}
+            {meta.instType === 'SWAP' ? '永续' : '现货'}
           </span>
           {chg != null && (
             <span className={`text-[13px] font-bold ${chg >= 0 ? 'text-[#ff4d67]' : 'text-[#00d68f]'}`}>
@@ -134,7 +129,7 @@ export default function MobileLayout() {
           </button>
           {/* 启停胶囊（呼吸灯） */}
           <button
-            disabled={!canControlDriving(role, venue)}
+            disabled={!canOperate}
             onClick={autopilotOn ? () => setBrakeOpen(true) : () => nav('/')}
             className={`h-8 px-3.5 rounded-full text-[12px] font-bold flex items-center gap-1.5 border transition-all ${
               autopilotOn
@@ -159,7 +154,7 @@ export default function MobileLayout() {
             正在重连实时推送，行情每 5 秒刷新
           </div>
         )}
-        {pageFor(pathname, role, venue)}
+        {pageFor(pathname)}
       </main>
 
       {/* 底部 TabBar（深色毛玻璃） */}

@@ -4,7 +4,6 @@ import {
   Radio, Button, Form, Slider, Modal, Divider, Empty, Tooltip,
 } from 'antd';
 import { ReloadOutlined } from '@ant-design/icons';
-import { useBrowserSession } from '../api/session';
 import LightweightChart from '../components/LightweightChart';
 import ConfirmSlider from '../components/ConfirmSlider';
 import InstrumentSelect from '../components/InstrumentSelect';
@@ -16,7 +15,7 @@ import { PERIODS, fmtPx, fmtTimeShort, pnlColor } from '../utils/format';
 import type { Candle } from '../api/types';
 
 export default function Market() {
-  const canOperate = useBrowserSession(s => s.role === 'operator');
+  const canOperate = useAppStore(s => s.canOperate);
   const env = useAppStore((s) => s.env);
   const hasKey = useAppStore((s) => s.hasKey);
   const sysInst = useAppStore((s) => s.instId);

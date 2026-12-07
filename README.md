@@ -16,7 +16,7 @@
 - **实盘执行引擎（OMS）**：订单全生命周期管理，限价 IOC 保护价偏移，防穿单
 - **风控中心**：事前/事中/事后三层风控，风险规则热重载、杠杆上限、熔断（kill-switch）、撤销/重试
 - **账户与资产**：OKX 账户总览、资产曲线、收益归因、回合统计（roundtrips）
-- **应用层鉴权（P0-1）**：`BV_API_TOKEN` Bearer Token，未配置时 fail-closed（交易/敏感接口全部 401，仅公开只读名单放行）
+- **访问控制**：本机和受信网络的浏览器可直接使用。脚本通过 `BV_API_TOKEN` 调用私有接口。
 - **多端 UI**：桌面 Web（Ant Design 5）+ 移动端 H5（Tailwind CSS v4，响应式）
 - **行情数据本地落库**：SQLite（`backend/data/`），可导出历史 K 线下游分析
 - **API Key 本地加密存储**：AES-256-GCM 加密（`secret.key` 落盘），密钥永不落明文、绝不入库
@@ -77,7 +77,7 @@ cd backend
 python -m venv .venv && .venv/Scripts/activate    # Windows
 python -m pip install -r requirements.txt
 
-# 可选：配置应用层访问令牌（不配置时交易接口 401，仅公开只读接口可用）
+# 脚本调用私有接口时配置服务端令牌
 # export BV_API_TOKEN=your-token
 
 python run.py
@@ -107,20 +107,19 @@ PYTHONPATH=. python -m pytest tests/ -q
 | --- | --- | --- |
 | `BV_HOST` | `127.0.0.1` | 后端监听地址（生产仅内网，由 Nginx 反代） |
 | `BV_PORT` | `8000` | 后端监听端口 |
-| `BV_API_TOKEN` | 空 | 应用层鉴权令牌。**必须配置**，否则交易/敏感接口一律 401 |
+| `BV_API_TOKEN` | 空 | 脚本访问私有接口使用的服务端令牌 |
+| `BV_BROWSER_ORIGIN`、`BV_BROWSER_CLIENT_IPS` | 空 | 线上浏览器的 HTTPS 站点地址和允许访问的来源 IP，多个 IP 以逗号分隔 |
 | `BV_OKX_REST_BASE` | `https://www.okx.com` | 大陆服务器连不上主站时切 `https://aws.okx.com` |
 | `BV_OKX_WS_PUBLIC` / `BV_OKX_WS_BUSINESS` / `BV_OKX_WS_PRIVATE` | 主站 WS | 对应 AWS 接入点按 `config.py` 头部注释切换 |
 
-OKX API Key **不在环境变量或仓库中**：登录后在 设置 页面配置，前端提交后 AES-256-GCM 加密落库；提交前运行 `/api/keys/test` 校验。OKX 后台创建 Key 时建议只勾「交易」权限、禁「提币」、绑定本机 IP。
+在「系统设置」配置 OKX API Key。连接测试由 `/api/keys/test` 完成，密钥提交后以 AES-256-GCM 加密落库。OKX 后台创建 Key 时建议只勾「交易」权限、禁「提币」、绑定本机 IP。
 
 ## API 概览（REST `/api` + WS）
 
 常用端点：`/health` `/status` `/instrument` `/venue` `/market/*` `/account/*` `/paper/*` `/brain/*` `/order/*` `/strategies/*` `/backtest/*` `/risk/*` `/roundtrips` `/audit-logs`。
 
-- PC 和 H5 使用同一个浏览器会话。新浏览器点击「登录此浏览器」，在已登录的管理设备打开同站点的 `/settings?access=1` 确认编号。已登录的浏览器也可从这个地址退出。默认权限是模拟盘只读。「模拟盘驾驶」可在模拟盘切换标的、杠杆、决策周期和启停自动驾驶，对应服务器授权参数 `--role paper_control`。实盘与账户管理需选择「交易与管理」。已有浏览器保存的有效令牌会自动换成会话并从本机存储移除。
-- 第一台设备可由服务器所有者在运行服务的 `backend` 目录执行 `.venv/bin/python -m app.api.browser_sessions 编号 --role operator` 确认。省略 `--role` 会授予模拟盘只读权限。编号有效期五分钟，会话有效期七天，可在设置退出。
-- 脚本继续使用 `Authorization: Bearer <BV_API_TOKEN>`。浏览器会话通过 HTTPS 的 HttpOnly Cookie 传输，写请求校验同源。私有 WebSocket 只接受管理权限。
-- 无令牌时白名单：`health/status/instrument/venue/…/market 公开只读`
+- 本机和受信网络的 PC、H5 直接打开即可使用。其他来源可查看公开行情。
+- 脚本继续使用 `Authorization: Bearer <BV_API_TOKEN>`。浏览器写请求和 WebSocket 校验同源。
 - 前端高风险下单操作要求 `confirm: true` 字段，后端二次校验
 - 接口 `GET /api/paper/forward-validation` 按空仓切换点后的完整轮次累计毛盈亏和双边成交费，每次清仓会把现金核对结果写入 `paper_forward_pnl` 审计记录。重置模拟账户会结束该次核对。
 
@@ -131,7 +130,7 @@ OKX API Key **不在环境变量或仓库中**：登录后在 设置 页面配�
 1. 后端只监听本机 `127.0.0.1:8000`，对外访问必须走反向代理 + HTTPS
 2. 环境变量走 `backend/.env`（gitignore，不入库）
 3. `backend/data/`（bitvault.db + secret.key）不入库，升级代码不会覆盖，**务必定期备份**
-4. 网页构建和浏览器登录均无需配置服务端令牌。将 `BV_API_TOKEN` 保存在后端服务环境中。
+4. 线上免登录访问配置服务端 `BV_BROWSER_ORIGIN` 和 `BV_BROWSER_CLIENT_IPS`。反代使用 `$remote_addr` 覆盖 `X-Forwarded-For`，Uvicorn 只信任本机反代的转发头。前端构建无需服务端令牌。
 
 ## 安全与合规
 

@@ -4,13 +4,10 @@ import { useNavigate } from 'react-router-dom';
 import { useAppStore } from '../store/useAppStore';
 import { getBrainStatus, updateBrainConfig, resetPaperAccount, getStatus, killSwitch } from '../api/endpoints';
 import { usePaperAccount } from './usePaperAccount';
-import { isSignedIn, useBrowserSession } from '../api/session';
 import { metaFromId } from '../components/InstrumentSelect';
 import { MCard, MCardTitle, MButton, MDialog, PnLText, toast } from './shared';
-import { tradingProductLabel } from '../utils/tradingProduct';
-import BrowserAccess from '../components/BrowserAccess';
 
-export default function MobileMine({ canDrive }: { canDrive: boolean }) {
+export default function MobileMine() {
   const nav = useNavigate();
   const venue = useAppStore((s) => s.venue);
   const instId = useAppStore((s) => s.instId);
@@ -18,16 +15,15 @@ export default function MobileMine({ canDrive }: { canDrive: boolean }) {
   const wsConnected = useAppStore((s) => s.wsConnected);
   const [brain, setBrain] = useState<any>(null);
   const [sys, setSys] = useState<any>(null);
-  const role = useBrowserSession(s => s.role);
-  const canOperate = role === 'operator';
-  const canRead = isSignedIn(role);
-  const [paper, setPaper] = usePaperAccount(canRead && venue === 'paper', 5000);
+  const canOperate = useAppStore(s => s.canOperate);
+  const [paper, setPaper] = usePaperAccount(canOperate === true && venue === 'paper', 5000);
   const [resetOpen, setResetOpen] = useState(false);
   const [killOpen, setKillOpen] = useState(false);
   const [modeConfirm, setModeConfirm] = useState<'normal' | 'sprint' | null>(null);
   const [busy, setBusy] = useState(false);
-  const confirmedLeverage = modeConfirm === 'sprint'
-    ? Math.min(10, brain?.leverage_cap ?? 10) : Math.min(2, brain?.leverage_cap ?? 2);
+  const normalLeverage = Math.min(2, brain?.leverage_cap ?? 2);
+  const sprintLeverage = Math.min(10, brain?.leverage_cap ?? 10);
+  const confirmedLeverage = modeConfirm === 'sprint' ? sprintLeverage : normalLeverage;
 
   useEffect(() => {
     const poll = async () => {
@@ -43,13 +39,13 @@ export default function MobileMine({ canDrive }: { canDrive: boolean }) {
   }, []);
 
   const switchMode = async (mode: 'normal' | 'sprint') => {
-    const lev = mode === 'sprint' ? Math.min(10, brain?.leverage_cap ?? 10) : Math.min(2, brain?.leverage_cap ?? 2);
+    const lev = mode === 'sprint' ? sprintLeverage : normalLeverage;
     setModeConfirm(null);
     setBusy(true);
     try {
       await updateBrainConfig({ mode, leverage: lev }, venue);
       setBrain(await getBrainStatus());
-      toast(`已切换到${mode === 'sprint' ? '冲刺' : '稳健'}模式（${tradingProductLabel(instId, lev)} ${lev}x）`);
+      toast(`已切换到${mode === 'sprint' ? '冲刺' : '稳健'}模式（${lev}x）`);
     } catch (e: any) {
       toast('切换失败：' + (e?.message || ''), 'err');
     } finally {
@@ -93,7 +89,6 @@ export default function MobileMine({ canDrive }: { canDrive: boolean }) {
 
   return (
     <div className="space-y-3.5 p-3.5">
-      {(role === 'guest' || role === 'pending') && <BrowserAccess />}
       {/* 账户卡 */}
       <MCard glow>
         <MCardTitle title={venue === 'paper' ? '模拟盘账户' : 'OKX 实盘账户'} extra={
@@ -115,7 +110,7 @@ export default function MobileMine({ canDrive }: { canDrive: boolean }) {
             <div className="text-[18px] font-bold tabular-nums">{paper.positions.length}<span className="text-[11px] text-white/58">个</span></div>
           </div>
         </div> : <span className="text-[13px] text-white/55">
-          {!canRead ? '登录后可查看账户资产' : venue === 'paper' ? '正在读取模拟账户…' : '实盘资产请在电脑端查看'}
+          {canOperate === false ? '当前网络仅可查看公开行情' : venue === 'paper' ? '正在读取模拟账户…' : '实盘资产请在电脑端查看'}
         </span>}
       </MCard>
 
@@ -126,19 +121,19 @@ export default function MobileMine({ canDrive }: { canDrive: boolean }) {
         } />
         <div className="grid grid-cols-2 gap-3">
           <ModeBtn
-            disabled={!canDrive || busy}
-            active={brain?.mode === 'normal' && brain?.leverage === Math.min(2, brain?.leverage_cap ?? 10)}
+            disabled={!canOperate || busy}
+            active={brain?.mode !== 'sprint'}
             title="稳健"
-            lev={`${Math.min(2, brain?.leverage_cap ?? 2)}x`}
-            desc={tradingProductLabel(instId, Math.min(2, brain?.leverage_cap ?? 2))}
+            lev={`${normalLeverage}x`}
+            desc="较低杠杆"
             onClick={() => setModeConfirm('normal')}
           />
           <ModeBtn
-            disabled={!canDrive || busy}
-            active={brain?.mode === 'sprint' && brain?.leverage === Math.min(10, brain?.leverage_cap ?? 10)}
+            disabled={!canOperate || busy}
+            active={brain?.mode === 'sprint'}
             title="冲刺"
-            lev={`${Math.min(10, brain?.leverage_cap ?? 10)}x`}
-            desc={tradingProductLabel(instId, Math.min(10, brain?.leverage_cap ?? 10))}
+            lev={`${sprintLeverage}x`}
+            desc="较高杠杆"
             onClick={() => setModeConfirm('sprint')}
           />
         </div>
@@ -212,7 +207,7 @@ export default function MobileMine({ canDrive }: { canDrive: boolean }) {
       <MDialog
         open={modeConfirm != null}
         title={`切换到${modeConfirm === 'sprint' ? '冲刺' : '稳健'}模式？`}
-        desc={`将使用${tradingProductLabel(instId, confirmedLeverage)} ${confirmedLeverage}x（风控上限 ${brain?.leverage_cap ?? 10}x）。杠杆调整保证金需求，下单金额由风险预算和单笔上限决定。`}
+        desc={`将使用 ${confirmedLeverage}x 杠杆（风控上限 ${brain?.leverage_cap ?? 10}x）。`}
         okText="确认切换"
         onOk={() => switchMode(modeConfirm!)}
         onClose={() => setModeConfirm(null)}

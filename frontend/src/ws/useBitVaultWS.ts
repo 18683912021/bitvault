@@ -1,6 +1,5 @@
 import { useEffect } from 'react';
 import type { WsMessage, WsSnapshot } from '../api/types';
-import { sessionExpired, useBrowserSession } from '../api/session';
 import { useAppStore } from '../store/useAppStore';
 import { useMarketStore } from '../store/useMarketStore';
 import { useAccountStore } from '../store/useAccountStore';
@@ -28,7 +27,7 @@ export function useBitVaultWS(enabled: boolean) {
       };
 
       ws.onmessage = (ev) => {
-        if (stopped || useBrowserSession.getState().role !== 'operator') return;
+        if (stopped || !useAppStore.getState().canOperate) return;
         try {
           const msg: WsMessage = JSON.parse(ev.data);
           route(msg);
@@ -41,7 +40,7 @@ export function useBitVaultWS(enabled: boolean) {
         if (stopped) return;
         useAppStore.getState().setWsConnected(false);
         if (ev.code === 4001) {
-          sessionExpired();
+          useAppStore.getState().setCanOperate(false);
           return;
         }
         retry = window.setTimeout(connect, delay);

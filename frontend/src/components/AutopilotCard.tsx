@@ -8,8 +8,6 @@ import {
 import { useAppStore } from '../store/useAppStore';
 import { getBrainStatus, updateBrainConfig } from '../api/endpoints';
 import { fmtPx, fmtTime } from '../utils/format';
-import { tradingProductLabel } from '../utils/tradingProduct';
-import { canControlDriving, useBrowserSession } from '../api/session';
 import { metaFromId } from './InstrumentSelect';
 import type { BrainStatus } from '../api/types';
 
@@ -26,7 +24,7 @@ const REGIME_TXT: Record<string, { label: string; color: string }> = {
 
 export default function AutopilotCard() {
   const venue = useAppStore((s) => s.venue);
-  const canOperate = useBrowserSession(s => canControlDriving(s.role, venue));
+  const canOperate = useAppStore(s => s.canOperate);
   const [st, setSt] = useState<BrainStatus | null>(null);
   const [switching, setSwitching] = useState(false);
 
@@ -57,7 +55,7 @@ export default function AutopilotCard() {
     const newLev = newMode === 'sprint' ? sprintLev : normalLev;
     Modal.confirm({
       title: newMode === 'sprint' ? '切换到冲刺模式？' : '切换到稳健模式？',
-      content: `将使用${tradingProductLabel(st?.inst_id || 'BTC-USDT', newLev)} ${newLev}x（风控上限 ${leverCap}x）。杠杆调整保证金需求，下单金额由风险预算和单笔上限决定。`,
+      content: `将使用 ${newLev}x 杠杆（风控上限 ${leverCap}x）。`,
       okText: '确认',
       cancelText: '取消',
       onOk: async () => {
@@ -136,7 +134,7 @@ export default function AutopilotCard() {
             color={isSprint ? 'red' : 'blue'}
             style={{ margin: 0, fontWeight: 700, fontSize: 12 }}
           >
-            {tradingProductLabel(st?.inst_id || 'BTC-USDT', leverage)} {leverage}x
+            {leverage}x
           </Tag>
         </Space>
 
