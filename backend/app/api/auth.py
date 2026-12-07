@@ -1,4 +1,4 @@
-"""本机与受信网络浏览器访问，脚本使用 Bearer Token，高风险操作校验 confirm。"""
+"""本机浏览器和已授权 API 访问，高风险操作校验 confirm。"""
 from __future__ import annotations
 
 import hmac
@@ -41,7 +41,10 @@ def is_public_get(request_path: str, method: str) -> bool:
 
 
 def browser_can_operate(connection: HTTPConnection) -> bool:
-    """使用 Uvicorn 从可信反代取得的地址，勿直接读取客户端的转发头。"""
+    """远程请求由私有反代携带令牌。直连本机的同源页面可直接使用。"""
+    auth = connection.headers.get("authorization", "")
+    if auth:
+        return auth.startswith("Bearer ") and valid_api_token(auth[7:].strip())
     if not connection.client:
         return False
     origin = connection.headers.get("origin")
@@ -53,12 +56,7 @@ def browser_can_operate(connection: HTTPConnection) -> bool:
 
     scheme = {"ws": "http", "wss": "https"}.get(connection.url.scheme, connection.url.scheme)
     host_origin = f"{scheme}://{connection.headers.get('host', '')}"
-    peer = connection.client.host
-    if config.BROWSER_ORIGIN:
-        return (scheme == "https" and host_origin == config.BROWSER_ORIGIN and
-                peer in config.BROWSER_CLIENT_IPS and origin in (None, host_origin))
-
-    if (peer not in LOOPBACK or connection.url.hostname not in LOOPBACK or
+    if (connection.client.host not in LOOPBACK or connection.url.hostname not in LOOPBACK or
             "x-forwarded-for" in connection.headers or "forwarded" in connection.headers):
         return False
     if origin in (None, host_origin):
@@ -73,14 +71,10 @@ def valid_api_token(token: str) -> bool:
 
 def _check_token(request: Request) -> Response | None:
     """返回 None=通过；否则返回 401 响应。"""
-    auth = request.headers.get("authorization", "")
-    if auth:
-        if auth.startswith("Bearer ") and valid_api_token(auth[7:].strip()):
-            return None
-        return JSONResponse(status_code=401, content={"detail": "访问令牌无效"})
     if browser_can_operate(request):
         return None
-    return JSONResponse(status_code=401, content={"detail": "当前访问来源无操作权限"})
+    detail = "访问令牌无效" if request.headers.get("authorization") else "当前访问未获授权"
+    return JSONResponse(status_code=401, content={"detail": detail})
 
 
 async def check_confirm(request: Request) -> Response | None:

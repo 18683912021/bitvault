@@ -1,4 +1,4 @@
-"""向本机、受信网络的浏览器和已授权脚本推送事件。"""
+"""向本机浏览器和已授权客户端推送事件。"""
 from __future__ import annotations
 
 import json

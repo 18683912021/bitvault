@@ -12,7 +12,6 @@ from app.api.auth import auth_middleware
 
 
 ORIGIN = "https://bitvault.test"
-OWNER = "192.0.2.10"
 VISITOR = "192.0.2.20"
 BROWSER = {"X-BitVault-Browser": "1"}
 API = {"Authorization": "Bearer script-token"}
@@ -20,8 +19,6 @@ API = {"Authorization": "Bearer script-token"}
 
 @pytest.fixture
 def app(monkeypatch):
-    monkeypatch.setattr(config, "BROWSER_ORIGIN", ORIGIN)
-    monkeypatch.setattr(config, "BROWSER_CLIENT_IPS", {OWNER})
     monkeypatch.setattr(config, "API_TOKEN", "script-token")
     app = FastAPI()
     app.middleware("http")(auth_middleware)
@@ -47,11 +44,12 @@ def app(monkeypatch):
     return app
 
 
-def test_trusted_browser_uses_both_venues_without_a_session(app):
+@pytest.mark.parametrize("peer", ["192.0.2.10", "2001:db8::1"])
+def test_authorized_proxy_uses_both_venues_without_an_app_session(app, peer):
     proxy = ProxyHeadersMiddleware(app, trusted_hosts="127.0.0.1")
-    forwarded = {"X-Forwarded-For": OWNER, "X-Forwarded-Proto": "https"}
+    forwarded = {"X-Forwarded-For": peer, "X-Forwarded-Proto": "https"}
     with TestClient(proxy, base_url="http://bitvault.test", client=("127.0.0.1", 1000),
-                    headers={**forwarded, **BROWSER}) as browser:
+                    headers={**forwarded, **BROWSER, **API}) as browser:
         response = browser.get("/api/status")
         assert response.json()["can_operate"]
         assert response.headers["cache-control"] == "private, no-store"
@@ -61,21 +59,25 @@ def test_trusted_browser_uses_both_venues_without_a_session(app):
         assert private.headers["cache-control"] == "private, no-store"
         write = {"Origin": ORIGIN}
         assert browser.post("/api/venue", headers=write, json={"venue": "okx"}).status_code == 400
-        assert browser.post("/api/venue", json={"venue": "okx", "confirm": True}).status_code == 401
-        assert browser.post("/api/venue", headers={"Origin": "https://other.test"},
-                            json={"venue": "okx", "confirm": True}).status_code == 401
         assert browser.post("/api/venue", headers=write, json={"venue": "okx", "confirm": True}).is_success
         assert browser.get("/api/status").json()["venue"] == "okx"
         with browser.websocket_connect("ws://bitvault.test/ws", headers=write) as stream:
             assert stream.receive_json()["topic"] == "snapshot"
-        with pytest.raises(WebSocketDisconnect):
-            with browser.websocket_connect("ws://bitvault.test/ws", headers={"Origin": "https://other.test"}):
-                pass
+
+
+def test_proxy_source_alone_is_not_authorization(app):
+    proxy = ProxyHeadersMiddleware(app, trusted_hosts="127.0.0.1")
+    forwarded = {"X-Forwarded-For": VISITOR, "X-Forwarded-Proto": "https", "Origin": ORIGIN, **BROWSER}
+    with TestClient(proxy, base_url="http://bitvault.test", client=("127.0.0.1", 1000),
+                    headers=forwarded) as browser:
+        assert browser.get("/api/status").json()["can_operate"] is False
+        assert browser.get("/api/keys").status_code == 401
+        assert browser.post("/api/venue", json={"venue": "okx", "confirm": True}).status_code == 401
 
 
 def test_public_browser_cannot_use_private_apis_or_stream(app):
     proxy = ProxyHeadersMiddleware(app, trusted_hosts="127.0.0.1")
-    misleading = {"X-Forwarded-For": OWNER, "Origin": ORIGIN, **BROWSER}
+    misleading = {"X-Forwarded-For": "127.0.0.1", "Origin": ORIGIN, **BROWSER}
     with TestClient(proxy, base_url=ORIGIN, client=(VISITOR, 1000), headers=misleading) as public:
         assert public.get("/api/status").json()["can_operate"] is False
         assert public.get("/api/keys").status_code == 401
@@ -89,7 +91,6 @@ def test_public_browser_cannot_use_private_apis_or_stream(app):
 
 
 def test_local_browser_and_vite_proxy_need_no_token(app, monkeypatch):
-    monkeypatch.setattr(config, "BROWSER_ORIGIN", "")
     monkeypatch.setattr(config, "API_TOKEN", "")
     with TestClient(app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 1000),
                     headers=BROWSER) as local:

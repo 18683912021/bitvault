@@ -234,7 +234,7 @@ export default function MobileHome() {
             <div className="text-[20px] font-bold tabular-nums">{paper.positions.length}<span className="text-[12px] text-white/58 font-medium ml-0.5">个</span></div>
           </div>
         </div> : <span className="text-[13px] text-white/55">
-          {canOperate === false ? '当前网络仅可查看公开行情' : isPaper ? '正在读取模拟账户…' : '实盘资产请在电脑端查看'}
+          {canOperate === false ? '仅可查看公开行情' : isPaper ? '正在读取模拟账户…' : '实盘资产请在电脑端查看'}
         </span>}
       </MCard>
 

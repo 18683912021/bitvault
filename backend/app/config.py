@@ -13,12 +13,8 @@ HOST = os.environ.get("BV_HOST", "127.0.0.1")
 PORT = int(os.environ.get("BV_PORT", "8000"))
 
 # 应用层访问令牌（P0-1 鉴权）：
-# 脚本以此令牌访问私有 API。浏览器的访问范围由本机或可信反向代理的来源地址决定。
+# 脚本和私有反代以此令牌访问 API。
 API_TOKEN = os.environ.get("BV_API_TOKEN", "")
-BROWSER_ORIGIN = os.environ.get("BV_BROWSER_ORIGIN", "").strip().rstrip("/")
-BROWSER_CLIENT_IPS = frozenset(
-    addr.strip() for addr in os.environ.get("BV_BROWSER_CLIENT_IPS", "").split(",") if addr.strip()
-)
 
 # CORS 允许的源（P1-7）：限制为本地开发/生产地址，禁止 all-origins。
 # 逗号分隔，如 "http://localhost:5173,http://127.0.0.1:8000"

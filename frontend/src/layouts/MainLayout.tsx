@@ -191,7 +191,7 @@ export default function MainLayout() {
           </Space>
         </Header>
         <Content style={{ margin: 16, padding: 16, background: token.colorBgContainer, borderRadius: 8, minHeight: 'auto' }}>
-          {showPage ? <Outlet /> : canOperate === false && <Typography.Text type="secondary">当前网络仅可查看公开行情。</Typography.Text>}
+          {showPage ? <Outlet /> : canOperate === false && <Typography.Text type="secondary">仅可查看公开行情。</Typography.Text>}
         </Content>
         <Layout.Footer style={{ textAlign: 'center', color: '#999', fontSize: 12 }}>
           BitVault · BTC 量化交易操作系统 · {fmtTime(Date.now())}

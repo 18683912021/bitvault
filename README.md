@@ -16,7 +16,7 @@
 - **实盘执行引擎（OMS）**：订单全生命周期管理，限价 IOC 保护价偏移，防穿单
 - **风控中心**：事前/事中/事后三层风控，风险规则热重载、杠杆上限、熔断（kill-switch）、撤销/重试
 - **账户与资产**：OKX 账户总览、资产曲线、收益归因、回合统计（roundtrips）
-- **访问控制**：本机和受信网络的浏览器可直接使用。脚本通过 `BV_API_TOKEN` 调用私有接口。
+- **访问控制**：本机浏览器可直接使用。私有反代和脚本通过 `BV_API_TOKEN` 调用私有接口。
 - **多端 UI**：桌面 Web（Ant Design 5）+ 移动端 H5（Tailwind CSS v4，响应式）
 - **行情数据本地落库**：SQLite（`backend/data/`），可导出历史 K 线下游分析
 - **API Key 本地加密存储**：AES-256-GCM 加密（`secret.key` 落盘），密钥永不落明文、绝不入库
@@ -108,7 +108,6 @@ PYTHONPATH=. python -m pytest tests/ -q
 | `BV_HOST` | `127.0.0.1` | 后端监听地址（生产仅内网，由 Nginx 反代） |
 | `BV_PORT` | `8000` | 后端监听端口 |
 | `BV_API_TOKEN` | 空 | 脚本访问私有接口使用的服务端令牌 |
-| `BV_BROWSER_ORIGIN`、`BV_BROWSER_CLIENT_IPS` | 空 | 线上浏览器的 HTTPS 站点地址和允许访问的来源 IP，多个 IP 以逗号分隔 |
 | `BV_OKX_REST_BASE` | `https://www.okx.com` | 大陆服务器连不上主站时切 `https://aws.okx.com` |
 | `BV_OKX_WS_PUBLIC` / `BV_OKX_WS_BUSINESS` / `BV_OKX_WS_PRIVATE` | 主站 WS | 对应 AWS 接入点按 `config.py` 头部注释切换 |
 
@@ -118,8 +117,8 @@ PYTHONPATH=. python -m pytest tests/ -q
 
 常用端点：`/health` `/status` `/instrument` `/venue` `/market/*` `/account/*` `/paper/*` `/brain/*` `/order/*` `/strategies/*` `/backtest/*` `/risk/*` `/roundtrips` `/audit-logs`。
 
-- 本机和受信网络的 PC、H5 直接打开即可使用。其他来源可查看公开行情。
-- 脚本继续使用 `Authorization: Bearer <BV_API_TOKEN>`。浏览器写请求和 WebSocket 校验同源。
+- 本机上的 PC 和 H5 可直接打开。线上私有访问由 HTTPS 反代认证设备并在服务端转发鉴权头。
+- 脚本通过 `Authorization: Bearer <BV_API_TOKEN>` 调用私有接口。浏览器写请求和 WebSocket 校验同源。
 - 前端高风险下单操作要求 `confirm: true` 字段，后端二次校验
 - 接口 `GET /api/paper/forward-validation` 按空仓切换点后的完整轮次累计毛盈亏和双边成交费，每次清仓会把现金核对结果写入 `paper_forward_pnl` 审计记录。重置模拟账户会结束该次核对。
 
@@ -130,7 +129,7 @@ PYTHONPATH=. python -m pytest tests/ -q
 1. 后端只监听本机 `127.0.0.1:8000`，对外访问必须走反向代理 + HTTPS
 2. 环境变量走 `backend/.env`（gitignore，不入库）
 3. `backend/data/`（bitvault.db + secret.key）不入库，升级代码不会覆盖，**务必定期备份**
-4. 线上免登录访问配置服务端 `BV_BROWSER_ORIGIN` 和 `BV_BROWSER_CLIENT_IPS`。反代使用 `$remote_addr` 覆盖 `X-Forwarded-For`，Uvicorn 只信任本机反代的转发头。前端构建无需服务端令牌。
+4. 私有反代只在服务端为已授权设备传递 `Authorization: Bearer <BV_API_TOKEN>`，并对写请求和 WebSocket 校验同源。服务端令牌由服务器保管。
 
 ## 安全与合规
 
