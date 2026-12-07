@@ -26,14 +26,14 @@ from app.brain.factor_engine import compute_factors, trend_of
 from app.core.trade_costs import net_breakeven_trigger, round_trip_pnl
 
 WARMUP = 120          # 与 autopilot LIMIT 120 一致
-PERIOD_MS = {"5m": 300_000, "15m": 900_000, "1H": 3_600_000, "4H": 14_400_000, "1D": 86_400_000}
+PERIOD_MS = {"1m": 60_000, "5m": 300_000, "15m": 900_000, "1H": 3_600_000, "4H": 14_400_000, "1D": 86_400_000}
 
 
 def mid_htf_period(period: str) -> str:
     """交易周期的中期 HTF 周期。
 
     1H 交易用 1D（真正的更高周期，避免与交易周期同频自证 → HTF 评分虚高）；
-    5m/15m 交易用 1H。4H 交易的 mid HTF 此处不涉及（生产不用 4H 交易）。
+    1m/5m/15m 交易用 1H。4H 交易的 mid HTF 此处不涉及。
     """
     return "1D" if period == "1H" else "1H"
 
@@ -73,6 +73,7 @@ class BTParams:
     slippage: float = 0.0002
     initial_equity: float = 10_000.0
     max_order_usdt: float = 200.0
+    leverage: int = 1
 
 
 def _apply_params(p: BTParams) -> dict:
@@ -173,7 +174,7 @@ class _Sim:
             fee = cost * self.p.fee_taker
             self.fee_total += fee
             pos.fees_paid += fee
-            realized = pos.unit_cost * qty - cost - fee   # (entry*(1+fee) - close - fee) * qty
+            realized = pos.unit_cost * qty - cost - fee
             self.cash -= cost + fee                       # 买回付出
         else:
             proceeds = qty * px
@@ -195,7 +196,7 @@ class _Sim:
             "regime": m.get("regime"), "entry": round(pos.entry, 2),
             "stopLoss": round(pos.sl, 2),
             "takeProfit": round(pos.tp3, 2),
-            "positionSize": round(qty * px, 2), "leverage": 1,
+            "positionSize": round(qty * px, 2), "leverage": self.p.leverage,
             "riskReward": m.get("rr"), "entryScore": m.get("score"),
             "atr_pct": m.get("atr_pct"), "adx": m.get("adx"),
             "volumeRatio": m.get("volume_ratio"), "rsi": m.get("rsi"),
@@ -467,7 +468,7 @@ def _run_rules_backtest(bars, bars_4h, bars_1h, p, period, start_ms, end_ms):
                 factors = compute_factors(candles)
                 if not factors.get("error"):
                     ctx = {"htf_4h": htf4h, "htf_1h": htf1h, "halted": False,
-                           "drawdown_pct": dd, "loss_streak": sim.loss_streak}
+                           "drawdown_pct": dd, "loss_streak": sim.loss_streak, "leverage": p.leverage}
                     sides = ("long", "short") if p.allow_short else ("long",)
                     for side in sides:
                         ev = se.evaluate_entry(
@@ -491,7 +492,7 @@ def _run_rules_backtest(bars, bars_4h, bars_1h, p, period, start_ms, end_ms):
                         mult = 0.5
                     notional, _note = se.position_size(
                         equity, equity, plan, dd, sim.loss_streak, p.max_order_usdt,
-                        fee_taker=p.fee_taker)
+                        fee_taker=p.fee_taker, leverage=p.leverage)
                     notional *= mult
                 if best and notional >= 1.0:
                     pending_entry = dict(notional=notional, plan=plan, score=score,
@@ -537,7 +538,7 @@ def _metrics(sim: _Sim, equity_curve: list[dict], p: BTParams, period: str) -> d
     if not equity_curve:
         return {}
     eq = [e["equity"] for e in equity_curve]
-    ppy = {"5m": 105_120, "15m": 35_040, "1H": 8_760}.get(period, 8760)
+    ppy = {"1m": 525_600, "5m": 105_120, "15m": 35_040, "1H": 8_760}.get(period, 8760)
     total_return = (eq[-1] / p.initial_equity - 1) * 100
     years = len(eq) / ppy
     annual = ((eq[-1] / p.initial_equity) ** (1 / years) - 1) * 100 if years > 0 and eq[-1] > 0 else 0

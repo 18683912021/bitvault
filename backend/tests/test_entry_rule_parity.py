@@ -60,8 +60,8 @@ def _candidate(candles, factors, side, ctx, **kwargs):
                 plan={'sl': 98, 'risk_dist': 2, 'rr': 2.5, 'entry': 100})
 
 
-def _flat_bars(n):
-    return [dict(ts=i * 300_000, o=100, h=100.1, l=99.9, c=100, vol=1) for i in range(n)]
+def _flat_bars(n, step=300_000):
+    return [dict(ts=i * step, o=100, h=100.1, l=99.9, c=100, vol=1) for i in range(n)]
 
 
 @pytest.mark.parametrize("side,mid,accepted", [
@@ -103,17 +103,23 @@ def test_breakeven_round_breaks_streak_without_diluting_average_loss(residue):
     assert metrics["win_rate"] == 0 and metrics["avg_loss"] == 1.5
 
 
-def test_backtest_enters_next_bar_and_does_not_read_beyond_window(monkeypatch):
-    monkeypatch.setattr(se, 'evaluate_entry', _candidate)
+@pytest.mark.parametrize("period,step", [("1m", 60_000), ("5m", 300_000)])
+def test_backtest_enters_next_bar_and_does_not_read_beyond_window(monkeypatch, period, step):
+    def entry(candles, factors, side, ctx, **kwargs):
+        assert ctx['leverage'] == 10
+        return _candidate(candles, factors, side, ctx, **kwargs)
+    monkeypatch.setattr(se, 'evaluate_entry', entry)
     monkeypatch.setattr(bt, 'compute_factors', lambda rows: {'atr_pct': 1, 'ema_slow': 100, 'macd_hist': 0})
-    bars = _flat_bars(124)
-    result = bt.run_rules_backtest(bars, [], [], end_ms=122 * 300_000)
+    bars = _flat_bars(124, step)
+    params = bt.BTParams(leverage=10)
+    result = bt.run_rules_backtest(bars, [], [], params, period, end_ms=122 * step)
     assert result['equity'][0]['equity'] == 10000  # decision bar has no fill yet
     assert result['journal'][0]['holdingBars'] == 1
-    assert result['journal'][0]['holdingTimeMin'] == 5
+    assert result['journal'][0]['holdingTimeMin'] == step / 60_000
+    assert result['journal'][0]['leverage'] == 10
     for bar in bars[122:]:
         bar.update(o=10000, h=10000, l=10000, c=10000)
-    again = bt.run_rules_backtest(bars, [], [], end_ms=122 * 300_000)
+    again = bt.run_rules_backtest(bars, [], [], params, period, end_ms=122 * step)
     assert again == result
 
 

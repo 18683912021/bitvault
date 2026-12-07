@@ -23,7 +23,7 @@ import time
 from urllib.parse import urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app.backtest.rules_backtest import BTParams, PERIOD_MS, run_rules_backtest
+from app.backtest.rules_backtest import BTParams, PERIOD_MS, WARMUP, mid_htf_period, run_rules_backtest
 from app.brain.signal_engine import RESEARCH_PULLBACK_HTF
 
 DAY = 86_400_000
@@ -46,9 +46,22 @@ class Study:
     end: int
     cache_dir: str
     candidates: dict[str, dict]
+    period: str = '5m'
+    leverage: int = 1
+
+    def data_periods(self) -> tuple[str, str, str]:
+        return self.period, mid_htf_period(self.period), '4H'
 
 
 OCTOBER = Study(START, SPLIT, END, 'entry_validation_20261008', CANDIDATES)
+DECEMBER_MINUTE = Study(
+    int(datetime(2026, 11, 7, tzinfo=timezone.utc).timestamp() * 1000),
+    int(datetime(2026, 11, 22, tzinfo=timezone.utc).timestamp() * 1000),
+    int(datetime(2026, 12, 7, 1, tzinfo=timezone.utc).timestamp() * 1000),
+    'paper_review_20261207_1m',
+    {'workspace_baseline': {}, RESEARCH_PULLBACK_HTF: {'strategy_mode': RESEARCH_PULLBACK_HTF}},
+    period='1m', leverage=10,
+)
 STUDIES = {
     'october': OCTOBER,
     'paper-htf': Study(
@@ -58,6 +71,8 @@ STUDIES = {
         'paper_review_20261204',
         {'workspace_baseline': {}, RESEARCH_PULLBACK_HTF: {'strategy_mode': RESEARCH_PULLBACK_HTF}},
     ),
+    'paper-htf-1m': DECEMBER_MINUTE,
+    'paper-htf-5m': replace(DECEMBER_MINUTE, period='5m', cache_dir='paper_review_20261207_5m'),
 }
 
 
@@ -75,8 +90,8 @@ def validate_bars(rows, symbol, period, start, end):
 
 def fetch(symbol, period, cache, study=OCTOBER):
     target = cache / f'{symbol}-{period}.json'
-    warm_start = study.start - 15 * DAY
     pm = PERIOD_MS[period]
+    warm_start = study.start - (WARMUP * pm if period == '1m' else 15 * DAY)
     end = study.end // pm * pm  # Only bars that closed by the cutoff.
     if target.exists():
         cached = json.loads(target.read_text())
@@ -129,12 +144,16 @@ def fetch(symbol, period, cache, study=OCTOBER):
 
 def replay(job):
     symbol, name, overrides, cache, study = job
+    period, mid_period, _ = study.data_periods()
     rows = {period: json.loads((cache / f'{symbol}-{period}.json').read_text())
-            for period in ('5m', '1H', '4H')}
-    p = replace(BTParams(symbol=symbol, strategy_mode='research_pullback'), **overrides)
+            for period in study.data_periods()}
+    bar_ms = PERIOD_MS[period]
+    p = replace(BTParams(symbol=symbol, strategy_mode='research_pullback', leverage=study.leverage,
+                         cooldown_bars=15 * 60_000 // bar_ms,
+                         loss_pause_bars=60 * 60_000 // bar_ms), **overrides)
     result = dict(symbol=symbol, candidate=name, params=vars(p), windows={})
     for window, start, end in [('train', study.start, study.split), ('validation', study.split, study.end)]:
-        r = run_rules_backtest(rows['5m'], rows['4H'], rows['1H'], p, '5m', start, end)
+        r = run_rules_backtest(rows[period], rows['4H'], rows[mid_period], p, period, start, end)
         result['windows'][window] = r['metrics']
         result['windows'][window]['start_ms'] = start
         result['windows'][window]['end_ms'] = end
@@ -153,7 +172,7 @@ def main():
     cache = args.cache or Path(__file__).resolve().parents[1] / 'data' / study.cache_dir
     cache.mkdir(parents=True, exist_ok=True)
     print('Fixed candidates and chronological split:', study.candidates, study.start, study.split, study.end, flush=True)
-    inputs = [(symbol, period) for symbol in args.symbols for period in ('5m', '1H', '4H')]
+    inputs = [(symbol, period) for symbol in args.symbols for period in study.data_periods()]
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         futures = [pool.submit(fetch, symbol, period, cache, study) for symbol, period in inputs]
         for future in concurrent.futures.as_completed(futures):
@@ -166,7 +185,7 @@ def main():
     paths = [cache / f'{symbol}-{period}.json' for symbol, period in inputs]
     data_files = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
     report = dict(source='https://www.okx.com/api/v5/market/history-candles',
-                  study=args.study, generated_at_ms=int(time.time() * 1000),
+                  study=args.study, period=study.period, generated_at_ms=int(time.time() * 1000),
                   start_ms=study.start, split_ms=study.split, end_ms=study.end,
                   untouched_holdout=False, data_sha256=data_files,
                   caveats=['Fees 0.1% per side; slippage 0.02% per side.',
