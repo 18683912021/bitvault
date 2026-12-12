@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS signals (
     instance_id INTEGER, ts INTEGER,
     action TEXT, reason TEXT, payload_json TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_signals_instance_ts ON signals (instance_id, ts DESC);
 CREATE TABLE IF NOT EXISTS orders (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     cl_ord_id TEXT UNIQUE, ord_id TEXT,
@@ -251,8 +252,15 @@ def executemany(sql: str, seq: list[tuple]) -> None:
 def upsert_bars(rows: list[tuple]) -> int:
     with _lock:
         _conn.executemany(
-            "INSERT OR REPLACE INTO bars (inst_id, period, open_time, o,h,l,c,vol,vol_ccy, source)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?)",
+            """INSERT INTO bars (inst_id, period, open_time, o,h,l,c,vol,vol_ccy, source)
+            VALUES (?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(inst_id, period, open_time) DO UPDATE SET
+                o=excluded.o, h=excluded.h, l=excluded.l, c=excluded.c,
+                vol=excluded.vol, vol_ccy=excluded.vol_ccy, source=excluded.source
+            WHERE bars.o IS NOT excluded.o OR bars.h IS NOT excluded.h
+                OR bars.l IS NOT excluded.l OR bars.c IS NOT excluded.c
+                OR bars.vol IS NOT excluded.vol OR bars.vol_ccy IS NOT excluded.vol_ccy
+                OR bars.source IS NOT excluded.source""",
             rows,
         )
         _conn.commit()
@@ -272,7 +280,7 @@ def get_setting(key: str, default: Any = None) -> Any:
 def set_setting(key: str, value: Any) -> None:
     execute(
         "INSERT INTO settings (key, value) VALUES (?,?) "
-        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE settings.value IS NOT excluded.value",
         (key, json.dumps(value)),
     )
 

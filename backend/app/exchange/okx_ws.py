@@ -140,47 +140,63 @@ class OkxWebSocket:
     async def _run(self) -> None:
         backoff = 1.0
         while not self._stopping:
+            connected_at = None
             try:
                 ws_kwargs: dict = {"ping_interval": None, "max_size": 2**23, "open_timeout": 15}
                 proxy = _proxy_from_env()
                 if proxy and not _should_bypass_proxy(self.url):
                     ws_kwargs["proxy"] = proxy
-                    log.info("[%s] 使用代理: %s", self.name, proxy)
+                    log.debug("[%s] 使用代理", self.name)
                 async with ws_connect(self.url, **ws_kwargs) as ws:
                     self._ws = ws
-                    self._set_status("connected")
-                    backoff = 1.0
-                    if self.client and self.client.api_key:
-                        login = self._login_payload()
-                        if login:
-                            await ws.send(json.dumps(login))
-                            ack = json.loads(await asyncio.wait_for(ws.recv(), 10))
-                            if ack.get("event") != "login" and ack.get("code") != "0":
-                                self._set_status("login_failed")
-                                log.error("[%s] 登录失败: %s", self.name, ack)
-                                await asyncio.sleep(5)
-                                continue
+                    login = self._login_payload()
+                    if login:
+                        try:
+                            await asyncio.wait_for(self._login(ws, login), timeout=10)
+                        except Exception:
+                            self._set_status("login_failed")
+                            raise
                     if self._channels:
                         await ws.send(json.dumps({"op": "subscribe", "args": self._channels}))
-                    recv_task = asyncio.create_task(self._recv_loop(ws))
-                    ping_task = asyncio.create_task(self._ping_loop(ws))
-                    done, pending = await asyncio.wait(
-                        {recv_task, ping_task}, return_when=asyncio.FIRST_EXCEPTION
-                    )
-                    for t in pending:
-                        t.cancel()
-                    for t in done:
-                        exc = t.exception()
-                        if exc and not isinstance(exc, asyncio.CancelledError):
-                            raise exc
+                    self.last_msg_ts = time.time()
+                    connected_at = time.monotonic()
+                    self._set_status("connected")
+                    tasks = {
+                        asyncio.create_task(self._recv_loop(ws)),
+                        asyncio.create_task(self._ping_loop(ws)),
+                    }
+                    try:
+                        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                        for task in done:
+                            task.result()
+                    finally:
+                        for task in tasks:
+                            task.cancel()
+                        await asyncio.gather(*tasks, return_exceptions=True)
             except asyncio.CancelledError:
                 return
             except Exception as e:
                 log.warning("[%s] 连接异常: %s", self.name, e)
-            self._ws = None
+            finally:
+                self._ws = None
             self._set_status("reconnecting")
+            # 连接稳定后才重置退避，避免握手成功后立即断开的连接频繁重试。
+            if connected_at is not None and time.monotonic() - connected_at >= 60:
+                backoff = 1.0
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, 60.0)
+
+    async def _login(self, ws, payload: dict) -> None:
+        await ws.send(json.dumps(payload))
+        while True:
+            ack = json.loads(await ws.recv())
+            event = ack.get("event")
+            code = str(ack.get("code", ""))
+            # 服务通知可能先于登录回执到达。
+            if event == "login" and code == "0":
+                return
+            if event in ("login", "error"):
+                raise ConnectionError(f"OKX WS 登录失败（code={code}）")
 
     async def _recv_loop(self, ws) -> None:
         async for raw in ws:
